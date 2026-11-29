@@ -1,4 +1,10 @@
-import { declareQueues, publishJob, QUEUES, type JobMessage } from "@jobs/shared";
+import {
+  declareQueues,
+  failPendingPublishes,
+  publishJob,
+  QUEUES,
+  type JobMessage,
+} from "@jobs/shared";
 import { connect, type ChannelModel, type ConfirmChannel } from "amqplib";
 
 export interface JobPublisher {
@@ -9,41 +15,115 @@ export interface JobPublisher {
 export function createRabbitPublisher(url: string | undefined): JobPublisher {
   let connection: ChannelModel | undefined;
   let channel: ConfirmChannel | undefined;
+  let channelConnection: ChannelModel | undefined;
   let connectionPromise: Promise<ChannelModel> | undefined;
   let channelPromise: Promise<ConfirmChannel> | undefined;
-  let channelFailure: Error | undefined;
+
+  const invalidateChannel = (failedChannel: ConfirmChannel): void => {
+    if (channel !== failedChannel) {
+      return;
+    }
+
+    channel = undefined;
+    channelConnection = undefined;
+    channelPromise = undefined;
+  };
+
+  const getConnection = (connectionUrl: string): Promise<ChannelModel> => {
+    if (connection) {
+      return Promise.resolve(connection);
+    }
+
+    const attempt = connect(connectionUrl).then(
+      (establishedConnection) => {
+        connection = establishedConnection;
+        const onError = (error: Error) => {
+          if (connection !== establishedConnection) {
+            return;
+          }
+          console.error("RabbitMQ connection error", error);
+          connection = undefined;
+          connectionPromise = undefined;
+          if (channelConnection === establishedConnection && channel) {
+            failPendingPublishes(channel, error);
+            invalidateChannel(channel);
+          }
+        };
+        const onClose = () => {
+          if (connection !== establishedConnection) {
+            return;
+          }
+          connection = undefined;
+          connectionPromise = undefined;
+          if (channelConnection === establishedConnection && channel) {
+            failPendingPublishes(channel, new Error("RabbitMQ publishing channel closed"));
+            invalidateChannel(channel);
+          }
+        };
+        establishedConnection.on("error", onError);
+        establishedConnection.on("close", onClose);
+        if (connectionPromise === attempt) {
+          connectionPromise = undefined;
+        }
+        return establishedConnection;
+      },
+      (error: unknown) => {
+        if (connectionPromise === attempt) {
+          connectionPromise = undefined;
+        }
+        throw error;
+      },
+    );
+    connectionPromise = attempt;
+    return attempt;
+  };
 
   const getChannel = (): Promise<ConfirmChannel> => {
-    if (channelFailure) {
-      return Promise.reject(channelFailure);
+    if (channel) {
+      return Promise.resolve(channel);
     }
     if (channelPromise) {
       return channelPromise;
     }
-    channelPromise = (async () => {
+
+    let initializingChannel: ConfirmChannel | undefined;
+    const attempt = (async () => {
       if (!url) {
         throw new Error("RabbitMQ URL is required");
       }
-      connectionPromise = connect(url);
-      connection = await connectionPromise;
-      const confirmChannel = await connection.createConfirmChannel();
+      const activeConnection = await getConnection(url);
+      const confirmChannel = await activeConnection.createConfirmChannel();
+      if (connection !== activeConnection) {
+        await confirmChannel.close().catch(() => undefined);
+        throw new Error("RabbitMQ connection closed during channel initialization");
+      }
+
+      initializingChannel = confirmChannel;
       channel = confirmChannel;
+      channelConnection = activeConnection;
       confirmChannel.on("error", (error) => {
         console.error("RabbitMQ publishing channel error", error);
-        channelFailure ??= error;
-        channel = undefined;
+        invalidateChannel(confirmChannel);
       });
       confirmChannel.on("close", () => {
-        channelFailure ??= new Error("RabbitMQ publishing channel closed");
-        channel = undefined;
+        invalidateChannel(confirmChannel);
       });
       await declareQueues(confirmChannel);
-      if (channelFailure) {
-        throw new Error("RabbitMQ publishing channel failed", { cause: channelFailure });
+      if (channel !== confirmChannel) {
+        throw new Error("RabbitMQ publishing channel failed during initialization");
       }
       return confirmChannel;
-    })();
-    return channelPromise;
+    })().catch((error: unknown) => {
+      if (channelPromise === attempt) {
+        channelPromise = undefined;
+      }
+      if (initializingChannel) {
+        invalidateChannel(initializingChannel);
+      }
+      throw error;
+    });
+    channelPromise = attempt;
+    return attempt;
   };
 
   return {
@@ -52,14 +132,17 @@ export function createRabbitPublisher(url: string | undefined): JobPublisher {
       await publishJob(confirmChannel, QUEUES.JOBS, message);
     },
     async close(): Promise<void> {
-      if (channel) {
-        await channel.close();
+      await Promise.all([
+        channelPromise?.catch(() => undefined),
+        connectionPromise?.catch(() => undefined),
+      ]);
+      const activeChannel = channel;
+      const activeConnection = connection;
+      if (activeChannel) {
+        await activeChannel.close();
       }
-      if (connection) {
-        await connection.close();
-      } else if (connectionPromise) {
-        const establishedConnection = await connectionPromise.catch(() => undefined);
-        await establishedConnection?.close();
+      if (activeConnection) {
+        await activeConnection.close();
       }
     },
   };

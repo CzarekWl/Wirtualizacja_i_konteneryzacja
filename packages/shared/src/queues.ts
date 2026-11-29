@@ -51,6 +51,18 @@ const pendingByChannel = new WeakMap<
   }
 >();
 
+export function failPendingPublishes(channel: PublishChannel, error: Error): void {
+  const pending = pendingByChannel.get(channel);
+  if (!pending) {
+    return;
+  }
+
+  pending.failure ??= error;
+  for (const confirm of [...pending.confirmations]) {
+    confirm(pending.failure);
+  }
+}
+
 export function publishJob(
   channel: PublishChannel,
   queue: (typeof QUEUES)[keyof typeof QUEUES],
@@ -61,17 +73,11 @@ export function publishJob(
     if (!pending) {
       const confirmations = new Set<Confirmation>();
       const state = { confirmations, failure: undefined as Error | undefined };
-      const failPending = (error: Error) => {
-        state.failure ??= error;
-        for (const confirm of [...confirmations]) {
-          confirm(state.failure);
-        }
-      };
       const onError = (error: Error) => {
-        failPending(error);
+        failPendingPublishes(channel, error);
       };
       const onClose = () => {
-        failPending(new Error("RabbitMQ publishing channel closed"));
+        failPendingPublishes(channel, new Error("RabbitMQ publishing channel closed"));
       };
       pending = state;
       pendingByChannel.set(channel, pending);

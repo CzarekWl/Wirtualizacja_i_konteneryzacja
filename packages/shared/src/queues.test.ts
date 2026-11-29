@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
 import { vi } from "vitest";
-import { declareQueues, publishJob, QUEUES } from "./queues.js";
+import { declareQueues, failPendingPublishes, publishJob, QUEUES } from "./queues.js";
 import type { JobMessage } from "./messages.js";
 
 const job: JobMessage = {
@@ -67,6 +67,13 @@ describe("queue declarations", () => {
 });
 
 describe("job publishing", () => {
+  it("ignores channel failures when no publications are pending", () => {
+    const { channel, sendToQueue } = createChannel();
+
+    expect(() => failPendingPublishes(channel, new Error("channel failed"))).not.toThrow();
+    expect(sendToQueue).not.toHaveBeenCalled();
+  });
+
   it("publishes persistent JSON and resolves on its confirmation", async () => {
     const { channel, sendToQueue } = createChannel();
     const publication = publishJob(channel, QUEUES.JOBS, job);
@@ -153,5 +160,18 @@ describe("job publishing", () => {
     await expect(publishJob(channel, QUEUES.JOBS, job)).rejects.toBe(error);
     expect(channel.listenerCount("error")).toBe(1);
     expect(channel.listenerCount("close")).toBe(1);
+  });
+
+  it("normalizes non-Error values thrown by sendToQueue", async () => {
+    const { channel, sendToQueue } = createChannel();
+    const sendFailure: unknown = "channel is closed";
+    sendToQueue.mockImplementationOnce(() => {
+      throw sendFailure;
+    });
+
+    await expect(publishJob(channel, QUEUES.JOBS, job)).rejects.toThrow(
+      "RabbitMQ publication failed",
+    );
+    expect(sendToQueue).toHaveBeenCalledOnce();
   });
 });

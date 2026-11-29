@@ -23,11 +23,11 @@ function createRabbitMocks() {
     sendToQueue,
     close: vi.fn().mockResolvedValue(undefined),
   });
-  const connection = {
+  const connection = Object.assign(new EventEmitter(), {
     createConfirmChannel: vi.fn().mockResolvedValue(channel),
     createChannel: vi.fn(),
     close: vi.fn().mockResolvedValue(undefined),
-  };
+  });
   connectMock.mockResolvedValue(connection);
   return { channel, connection, sendToQueue };
 }
@@ -85,8 +85,17 @@ describe("RabbitMQ job publisher", () => {
     expect(connection.close).toHaveBeenCalledOnce();
   });
 
-  it("logs channel errors, rejects pending work, and keeps permanent listeners", async () => {
-    const { channel, sendToQueue } = createRabbitMocks();
+  it("recreates a channel after an error and rejects pending work", async () => {
+    const { channel, connection, sendToQueue } = createRabbitMocks();
+    const nextSendToQueue = vi.fn<ConfirmChannel["sendToQueue"]>().mockReturnValue(false);
+    const nextChannel = Object.assign(new EventEmitter(), {
+      assertQueue: vi.fn().mockResolvedValue({}),
+      sendToQueue: nextSendToQueue,
+      close: vi.fn().mockResolvedValue(undefined),
+    });
+    connection.createConfirmChannel
+      .mockResolvedValueOnce(channel)
+      .mockResolvedValueOnce(nextChannel);
     const publisher = createRabbitPublisher("amqp://localhost");
     const logError = vi.spyOn(console, "error").mockImplementation(() => {});
     const publication = publisher.publish(job);
@@ -99,7 +108,13 @@ describe("RabbitMQ job publisher", () => {
     expect(logError).toHaveBeenCalledExactlyOnceWith("RabbitMQ publishing channel error", error);
     expect(channel.listenerCount("error")).toBe(2);
     expect(channel.listenerCount("close")).toBe(2);
-    await expect(publisher.publish(job)).rejects.toBe(error);
+
+    const recovered = publisher.publish(job);
+    await vi.waitFor(() => expect(nextSendToQueue).toHaveBeenCalledOnce());
+    nextSendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await expect(recovered).resolves.toBeUndefined();
+    expect(connectMock).toHaveBeenCalledOnce();
+    expect(connection.createConfirmChannel).toHaveBeenCalledTimes(2);
     expect(sendToQueue).toHaveBeenCalledOnce();
 
     await publisher.close();
@@ -113,18 +128,35 @@ describe("RabbitMQ job publisher", () => {
     expect(connectMock).not.toHaveBeenCalled();
   });
 
-  it("closes cleanly if the connection attempt fails", async () => {
+  it("clears a failed connection attempt so a later publish can recover", async () => {
     const error = new Error("connection failed");
-    connectMock.mockRejectedValueOnce(error);
+    const { channel, connection, sendToQueue } = createRabbitMocks();
+    connectMock.mockReset().mockRejectedValueOnce(error).mockResolvedValueOnce(connection);
     const publisher = createRabbitPublisher("amqp://localhost");
 
     await expect(publisher.publish(job)).rejects.toBe(error);
+    const publication = publisher.publish(job);
+    await vi.waitFor(() => expect(sendToQueue).toHaveBeenCalledOnce());
+    sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await expect(publication).resolves.toBeUndefined();
+    expect(connectMock).toHaveBeenCalledTimes(2);
+    expect(connection.createConfirmChannel).toHaveBeenCalledOnce();
+    expect(channel.assertQueue).toHaveBeenCalledTimes(3);
     await expect(publisher.close()).resolves.toBeUndefined();
   });
 
   it("rejects initialization if the channel fails while queues are declared", async () => {
     const { channel, connection } = createRabbitMocks();
+    const retrySendToQueue = vi.fn<ConfirmChannel["sendToQueue"]>().mockReturnValue(false);
+    const retryChannel = Object.assign(new EventEmitter(), {
+      assertQueue: vi.fn().mockResolvedValue({}),
+      sendToQueue: retrySendToQueue,
+      close: vi.fn().mockResolvedValue(undefined),
+    });
     const channelError = new Error("channel failed during setup");
+    connection.createConfirmChannel
+      .mockResolvedValueOnce(channel)
+      .mockResolvedValueOnce(retryChannel);
     channel.assertQueue.mockImplementationOnce(() => {
       channel.emit("error", channelError);
       return Promise.resolve({});
@@ -137,14 +169,27 @@ describe("RabbitMQ job publisher", () => {
       "RabbitMQ publishing channel error",
       channelError,
     );
-    expect(connection.createConfirmChannel).toHaveBeenCalledOnce();
+    const retry = publisher.publish(job);
+    await vi.waitFor(() => expect(retrySendToQueue).toHaveBeenCalledOnce());
+    retrySendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await expect(retry).resolves.toBeUndefined();
+    expect(connection.createConfirmChannel).toHaveBeenCalledTimes(2);
 
     await publisher.close();
     expect(connection.close).toHaveBeenCalledOnce();
   });
 
-  it("rejects pending and future publishes when the channel closes", async () => {
+  it("recreates a closed channel and ignores events from its predecessor", async () => {
     const { channel, connection, sendToQueue } = createRabbitMocks();
+    const nextSendToQueue = vi.fn<ConfirmChannel["sendToQueue"]>().mockReturnValue(false);
+    const nextChannel = Object.assign(new EventEmitter(), {
+      assertQueue: vi.fn().mockResolvedValue({}),
+      sendToQueue: nextSendToQueue,
+      close: vi.fn().mockResolvedValue(undefined),
+    });
+    connection.createConfirmChannel
+      .mockResolvedValueOnce(channel)
+      .mockResolvedValueOnce(nextChannel);
     const publisher = createRabbitPublisher("amqp://localhost");
     const publication = publisher.publish(job);
 
@@ -152,12 +197,165 @@ describe("RabbitMQ job publisher", () => {
     channel.emit("close");
 
     await expect(publication).rejects.toThrow("RabbitMQ publishing channel closed");
-    expect(channel.listenerCount("error")).toBe(2);
-    expect(channel.listenerCount("close")).toBe(2);
-    await expect(publisher.publish(job)).rejects.toThrow("RabbitMQ publishing channel closed");
-    expect(connection.createConfirmChannel).toHaveBeenCalledOnce();
+    const recovered = publisher.publish({ ...job, attempt: 2 });
+    await vi.waitFor(() => expect(nextSendToQueue).toHaveBeenCalledOnce());
+
+    channel.emit("close");
+    const concurrent = publisher.publish({ ...job, attempt: 3 });
+    await vi.waitFor(() => expect(nextSendToQueue).toHaveBeenCalledTimes(2));
+    nextSendToQueue.mock.calls[0]?.[3]?.(null, {});
+    nextSendToQueue.mock.calls[1]?.[3]?.(null, {});
+    await expect(Promise.all([recovered, concurrent])).resolves.toEqual([undefined, undefined]);
+
+    expect(connectMock).toHaveBeenCalledOnce();
+    expect(connection.createConfirmChannel).toHaveBeenCalledTimes(2);
     expect(sendToQueue).toHaveBeenCalledOnce();
+    expect(nextChannel.assertQueue).toHaveBeenCalledTimes(3);
 
     await publisher.close();
+  });
+
+  it("recreates a channel after its connection closes", async () => {
+    const { channel, connection, sendToQueue } = createRabbitMocks();
+    const recoveredSendToQueue = vi.fn<ConfirmChannel["sendToQueue"]>().mockReturnValue(false);
+    const recoveredChannel = Object.assign(new EventEmitter(), {
+      assertQueue: vi.fn().mockResolvedValue({}),
+      sendToQueue: recoveredSendToQueue,
+      close: vi.fn().mockResolvedValue(undefined),
+    });
+    const recoveredConnection = Object.assign(new EventEmitter(), {
+      createConfirmChannel: vi.fn().mockResolvedValue(recoveredChannel),
+      createChannel: vi.fn(),
+      close: vi.fn().mockResolvedValue(undefined),
+    });
+    connection.createConfirmChannel.mockResolvedValueOnce(channel);
+    connectMock
+      .mockReset()
+      .mockResolvedValueOnce(connection)
+      .mockResolvedValueOnce(recoveredConnection);
+    const publisher = createRabbitPublisher("amqp://localhost");
+    const pending = publisher.publish(job);
+
+    await vi.waitFor(() => expect(sendToQueue).toHaveBeenCalledOnce());
+    connection.emit("close");
+    await expect(pending).rejects.toThrow("RabbitMQ publishing channel closed");
+
+    const next = publisher.publish({ ...job, attempt: 2 });
+    await vi.waitFor(() => expect(recoveredSendToQueue).toHaveBeenCalledOnce());
+    recoveredSendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await expect(next).resolves.toBeUndefined();
+
+    expect(connectMock).toHaveBeenCalledTimes(2);
+    expect(recoveredConnection.createConfirmChannel).toHaveBeenCalledOnce();
+    await publisher.close();
+  });
+
+  it("reconnects after connection errors and ignores stale connection events", async () => {
+    const { connection, sendToQueue } = createRabbitMocks();
+    const recoveredSendToQueue = vi.fn<ConfirmChannel["sendToQueue"]>().mockReturnValue(false);
+    const recoveredChannel = Object.assign(new EventEmitter(), {
+      assertQueue: vi.fn().mockResolvedValue({}),
+      sendToQueue: recoveredSendToQueue,
+      close: vi.fn().mockResolvedValue(undefined),
+    });
+    const recoveredConnection = Object.assign(new EventEmitter(), {
+      createConfirmChannel: vi.fn().mockResolvedValue(recoveredChannel),
+      createChannel: vi.fn(),
+      close: vi.fn().mockResolvedValue(undefined),
+    });
+    connectMock
+      .mockReset()
+      .mockResolvedValueOnce(connection)
+      .mockResolvedValueOnce(recoveredConnection);
+    const publisher = createRabbitPublisher("amqp://localhost");
+    const logError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const pending = publisher.publish(job);
+
+    await vi.waitFor(() => expect(sendToQueue).toHaveBeenCalledOnce());
+    const connectionError = new Error("connection failure");
+    connection.emit("error", connectionError);
+    await expect(pending).rejects.toBe(connectionError);
+
+    const recovered = publisher.publish({ ...job, attempt: 2 });
+    await vi.waitFor(() => expect(recoveredSendToQueue).toHaveBeenCalledOnce());
+    recoveredSendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await expect(recovered).resolves.toBeUndefined();
+
+    connection.emit("error", new Error("stale connection error"));
+    connection.emit("close");
+    const stillUsable = publisher.publish({ ...job, attempt: 3 });
+    await vi.waitFor(() => expect(recoveredSendToQueue).toHaveBeenCalledTimes(2));
+    recoveredSendToQueue.mock.calls[1]?.[3]?.(null, {});
+    await expect(stillUsable).resolves.toBeUndefined();
+
+    expect(connectMock).toHaveBeenCalledTimes(2);
+    expect(recoveredConnection.createConfirmChannel).toHaveBeenCalledOnce();
+    expect(logError).toHaveBeenCalledExactlyOnceWith("RabbitMQ connection error", connectionError);
+    await publisher.close();
+  });
+
+  it("closes a channel created by a connection that closed during initialization", async () => {
+    const staleChannel = Object.assign(new EventEmitter(), {
+      assertQueue: vi.fn().mockResolvedValue({}),
+      sendToQueue: vi.fn<ConfirmChannel["sendToQueue"]>().mockReturnValue(false),
+      close: vi.fn().mockRejectedValue(new Error("channel already closed")),
+    });
+    let resolveChannel: (value: typeof staleChannel) => void = () => {};
+    const pendingChannel = new Promise<typeof staleChannel>((resolve) => {
+      resolveChannel = resolve;
+    });
+    const connection = Object.assign(new EventEmitter(), {
+      createConfirmChannel: vi.fn(() => pendingChannel),
+      close: vi.fn().mockResolvedValue(undefined),
+    });
+    const recoveredSendToQueue = vi.fn<ConfirmChannel["sendToQueue"]>().mockReturnValue(false);
+    const recoveredChannel = Object.assign(new EventEmitter(), {
+      assertQueue: vi.fn().mockResolvedValue({}),
+      sendToQueue: recoveredSendToQueue,
+      close: vi.fn().mockResolvedValue(undefined),
+    });
+    const recoveredConnection = Object.assign(new EventEmitter(), {
+      createConfirmChannel: vi.fn().mockResolvedValue(recoveredChannel),
+      close: vi.fn().mockResolvedValue(undefined),
+    });
+    connectMock
+      .mockReset()
+      .mockResolvedValueOnce(connection)
+      .mockResolvedValueOnce(recoveredConnection);
+    const publisher = createRabbitPublisher("amqp://localhost");
+    const pending = publisher.publish(job);
+
+    await vi.waitFor(() => expect(connection.createConfirmChannel).toHaveBeenCalledOnce());
+    connection.emit("close");
+    resolveChannel(staleChannel);
+    await expect(pending).rejects.toThrow(
+      "RabbitMQ connection closed during channel initialization",
+    );
+    expect(staleChannel.close).toHaveBeenCalledOnce();
+
+    const recovered = publisher.publish({ ...job, attempt: 2 });
+    await vi.waitFor(() => expect(recoveredSendToQueue).toHaveBeenCalledOnce());
+    recoveredSendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await expect(recovered).resolves.toBeUndefined();
+    expect(connectMock).toHaveBeenCalledTimes(2);
+    await publisher.close();
+  });
+
+  it("settles close while a connection attempt is rejected", async () => {
+    let rejectConnection: (error: Error) => void = () => {};
+    connectMock.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectConnection = reject;
+        }),
+    );
+    const publisher = createRabbitPublisher("amqp://localhost");
+    const publication = publisher.publish(job);
+    const closing = publisher.close();
+
+    const error = new Error("connection failed");
+    rejectConnection(error);
+    await expect(publication).rejects.toBe(error);
+    await expect(closing).resolves.toBeUndefined();
   });
 });

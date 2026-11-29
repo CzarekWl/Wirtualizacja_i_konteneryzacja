@@ -152,6 +152,20 @@ describe("API endpoints", () => {
   });
 
   it("returns a generic 500 response when RabbitMQ publishing fails", async () => {
+    const jobStatuses = new Map<string, string>();
+    insertJob.mockImplementation((statement, values) => {
+      if (statement.startsWith("INSERT INTO jobs")) {
+        jobStatuses.set(createdJob.id, "pending");
+        return Promise.resolve({ rows: [createdJob] });
+      }
+      if (statement.startsWith("UPDATE jobs")) {
+        const [id] = values;
+        if (id && jobStatuses.get(id) === "pending") {
+          jobStatuses.set(id, "failed");
+        }
+      }
+      return Promise.resolve({ rows: [] });
+    });
     publish.mockRejectedValueOnce(new Error("private RabbitMQ credentials"));
 
     const response = await postJob(sumJob);
@@ -160,6 +174,26 @@ describe("API endpoints", () => {
     expect(response.status).toBe(500);
     expect(body).toBe('{"error":"Failed to create job"}');
     expect(body).not.toContain("RabbitMQ");
+    expect(insertJob).toHaveBeenNthCalledWith(
+      2,
+      "UPDATE jobs SET status = 'failed', error = $2, finished_at = now() WHERE id = $1 AND status = 'pending'",
+      [createdJob.id, "RabbitMQ publication failed or its confirmation was lost"],
+    );
+    expect(jobStatuses.get(createdJob.id)).toBe("failed");
+  });
+
+  it("allows later jobs after a publish failure and preserves the successful response", async () => {
+    publish.mockRejectedValueOnce(new Error("connection failed")).mockResolvedValueOnce(undefined);
+
+    const failedResponse = await postJob(sumJob);
+    const recoveredResponse = await postJob(sumJob);
+
+    expect(failedResponse.status).toBe(500);
+    expect(await failedResponse.json()).toEqual({ error: "Failed to create job" });
+    expect(recoveredResponse.status).toBe(202);
+    expect(await recoveredResponse.json()).toEqual(createdJob);
+    expect(insertJob).toHaveBeenCalledTimes(3);
+    expect(publish).toHaveBeenCalledTimes(2);
   });
 
   it("supports a function publisher and job creation without a publisher", async () => {

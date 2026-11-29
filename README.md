@@ -123,10 +123,6 @@ curl --request POST http://localhost:3000/jobs \
   --data '{"type":"sum","payload":{"numbers":[1,2,3]}}'
 ```
 
-In the Management UI, open **Queues and Streams** and inspect the `jobs`
-queue. Confirm that `Ready` includes at least one message, or open the
-queue and use **Get messages** to view the published JSON. The UI was not
-used to verify a live environment in this repository during implementation.
 
 ## Scripts
 

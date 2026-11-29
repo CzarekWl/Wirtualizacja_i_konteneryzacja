@@ -98,7 +98,15 @@ export function createApp(pool: DatabasePool, publisher?: Publisher): Express {
             jobId: id,
             attempt: 1,
           });
-          await publish(message);
+          try {
+            await publish(message);
+          } catch (error) {
+            await pool.query(
+              "UPDATE jobs SET status = 'failed', error = $2, finished_at = now() WHERE id = $1 AND status = 'pending'",
+              [id, "RabbitMQ publication failed or its confirmation was lost"],
+            );
+            throw error;
+          }
         }
         response.status(202).json({ id, status });
       } catch (error) {
