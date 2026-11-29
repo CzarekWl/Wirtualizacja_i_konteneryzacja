@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@jobs/shared": "workspace:*",
+    "amqplib": "^2.4.2",
     "express": "^5.3.0",
     "pg": "^8.23.1"
   },

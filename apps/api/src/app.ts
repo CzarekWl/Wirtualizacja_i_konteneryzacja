@@ -1,5 +1,6 @@
-import { JobId, JobRequest } from "@jobs/shared";
+import { JobId, JobMessage, JobRequest, type JobMessage as JobMessageType } from "@jobs/shared";
 import express, { type ErrorRequestHandler, type Express } from "express";
+import type { JobPublisher } from "./rabbitmq.js";
 
 interface ReadinessClient {
   query(statement: string): Promise<unknown>;
@@ -67,8 +68,11 @@ const handleError: ErrorRequestHandler = (error: unknown, request, response, nex
   response.status(status).json({ error: message });
 };
 
-export function createApp(pool: DatabasePool): Express {
+type Publisher = JobPublisher | ((message: JobMessageType) => Promise<void>);
+
+export function createApp(pool: DatabasePool, publisher?: Publisher): Express {
   const app: Express = express();
+  const publish = typeof publisher === "function" ? publisher : publisher?.publish.bind(publisher);
 
   app.post(
     "/jobs",
@@ -87,6 +91,15 @@ export function createApp(pool: DatabasePool): Express {
           [job.data.type, JSON.stringify(job.data.payload)],
         );
         const [{ id, status }] = rows;
+        if (publish) {
+          const message = JobMessage.parse({
+            ...job.data,
+            version: 1,
+            jobId: id,
+            attempt: 1,
+          });
+          await publish(message);
+        }
         response.status(202).json({ id, status });
       } catch (error) {
         throw new JobOperationError("Failed to create job", error);

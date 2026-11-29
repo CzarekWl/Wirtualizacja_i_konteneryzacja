@@ -3,10 +3,9 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
-import { QUEUES, type JobMessage } from "@jobs/shared";
+import { publishJob, QUEUES, type JobMessage } from "@jobs/shared";
 import { connect } from "amqplib";
 import { expect, it, vi } from "vitest";
-import { publishJob } from "./queues.js";
 
 function docker(...args: string[]): string {
   return execFileSync("docker", args, { encoding: "utf8", timeout: 30_000 }).trim();

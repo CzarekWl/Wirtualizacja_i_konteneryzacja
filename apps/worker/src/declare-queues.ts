@@ -1,6 +1,6 @@
 import process from "node:process";
+import { declareQueues } from "@jobs/shared";
 import { connect } from "amqplib";
-import { declareQueues } from "./queues.js";
 
 async function main(): Promise<void> {
   const url = process.env.RABBITMQ_URL;

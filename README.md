@@ -100,6 +100,34 @@ Submit 100 valid sum jobs to the local API:
 ./scripts/demo.sh
 ```
 
+## RabbitMQ Management UI verification
+
+Copy `.env.example` to `.env` and set `POSTGRES_PASSWORD` and `RABBITMQ_PASSWORD`.
+Start the infrastructure and API:
+
+```sh
+docker compose up -d postgres rabbitmq
+set -a
+. ./.env
+set +a
+pnpm dev:api
+```
+
+Open `http://127.0.0.1:15672` and sign in with the `RABBITMQ_USER` and
+`RABBITMQ_PASSWORD` values from `.env`.
+Create a job with `POST /jobs`, for example:
+
+```sh
+curl --request POST http://localhost:3000/jobs \
+  --header "Content-Type: application/json" \
+  --data '{"type":"sum","payload":{"numbers":[1,2,3]}}'
+```
+
+In the Management UI, open **Queues and Streams** and inspect the `jobs`
+queue. Confirm that `Ready` includes at least one message, or open the
+queue and use **Get messages** to view the published JSON. The UI was not
+used to verify a live environment in this repository during implementation.
+
 ## Scripts
 
 ```sh

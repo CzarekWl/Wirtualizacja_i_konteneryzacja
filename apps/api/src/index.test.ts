@@ -1,6 +1,7 @@
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { JobMessage } from "@jobs/shared";
 import { createApp } from "./app.js";
 
 interface TestClient {
@@ -18,6 +19,7 @@ describe("API endpoints", () => {
     >();
   const release = vi.fn<(destroy?: boolean) => void>();
   const connect = vi.fn<() => Promise<TestClient>>();
+  const publish = vi.fn<(message: unknown) => Promise<void>>();
   const sumJob = { type: "sum", payload: { numbers: [1, 2] } };
   const createdJob = { id: "94c1923a-5361-4230-9904-5949ec415ad4", status: "pending" };
   const fullJob = {
@@ -46,7 +48,7 @@ describe("API endpoints", () => {
   }
 
   beforeAll(async () => {
-    const app = createApp({ connect, query: insertJob });
+    const app = createApp({ connect, query: insertJob }, { publish, close: vi.fn(async () => {}) });
     app.set("env", "production");
     server = app.listen(0, "127.0.0.1");
     await new Promise<void>((resolve) => server.once("listening", resolve));
@@ -58,6 +60,7 @@ describe("API endpoints", () => {
   beforeEach(() => {
     query.mockReset();
     insertJob.mockReset().mockResolvedValue({ rows: [createdJob] });
+    publish.mockReset().mockResolvedValue();
     release.mockReset();
     connect.mockReset().mockResolvedValue({ query, release });
   });
@@ -83,8 +86,63 @@ describe("API endpoints", () => {
       "INSERT INTO jobs (type, payload, status) VALUES ($1, $2, 'pending') RETURNING id, status",
       ["sum", JSON.stringify(sumJob.payload)],
     );
+    expect(publish).toHaveBeenCalledExactlyOnceWith({
+      version: 1,
+      jobId: createdJob.id,
+      attempt: 1,
+      ...sumJob,
+    });
+    expect(insertJob.mock.invocationCallOrder[0]).toBeLessThan(
+      publish.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+    );
     expect(response.status).toBe(202);
     expect(await response.json()).toEqual(createdJob);
+  });
+
+  it("validates the RabbitMQ message using JobMessage.parse before publishing", async () => {
+    const parse = vi.spyOn(JobMessage, "parse");
+
+    const response = await postJob(sumJob);
+
+    expect(parse).toHaveBeenCalledExactlyOnceWith({
+      version: 1,
+      jobId: createdJob.id,
+      attempt: 1,
+      ...sumJob,
+    });
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(202);
+    parse.mockRestore();
+  });
+
+  it("does not publish a message when the database insert fails", async () => {
+    insertJob.mockRejectedValueOnce(new Error("database unavailable"));
+
+    const response = await postJob(sumJob);
+
+    expect(response.status).toBe(500);
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("does not publish an invalid job message", async () => {
+    insertJob.mockResolvedValueOnce({ rows: [{ id: "not-a-uuid", status: "pending" }] });
+
+    const response = await postJob(sumJob);
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: "Failed to create job" });
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("returns a generic 500 response when RabbitMQ publishing fails", async () => {
+    publish.mockRejectedValueOnce(new Error("private RabbitMQ credentials"));
+
+    const response = await postJob(sumJob);
+    const body = await response.text();
+
+    expect(response.status).toBe(500);
+    expect(body).toBe('{"error":"Failed to create job"}');
+    expect(body).not.toContain("RabbitMQ");
   });
 
   it("accepts a maximum-length CSV that exceeds the default JSON limit", async () => {

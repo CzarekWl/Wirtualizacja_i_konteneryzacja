@@ -13,7 +13,7 @@ describe("queue declaration command", () => {
 
   afterEach(() => {
     vi.doUnmock("amqplib");
-    vi.doUnmock("./queues.js");
+    vi.doUnmock("@jobs/shared");
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     process.exitCode = originalExitCode;
@@ -23,7 +23,7 @@ describe("queue declaration command", () => {
     vi.stubEnv("RABBITMQ_URL", "");
     const connect = vi.fn();
     vi.doMock("amqplib", () => ({ connect }));
-    vi.doMock("./queues.js", () => ({ declareQueues: vi.fn() }));
+    vi.doMock("@jobs/shared", () => ({ declareQueues: vi.fn() }));
 
     await import("./declare-queues.js");
 
@@ -41,7 +41,7 @@ describe("queue declaration command", () => {
     const connect = vi.fn().mockResolvedValue(connection);
     const declareQueues = vi.fn().mockResolvedValue(undefined);
     vi.doMock("amqplib", () => ({ connect }));
-    vi.doMock("./queues.js", () => ({ declareQueues }));
+    vi.doMock("@jobs/shared", () => ({ declareQueues }));
 
     await import("./declare-queues.js");
 
@@ -60,7 +60,7 @@ describe("queue declaration command", () => {
     const connect = vi.fn().mockResolvedValue(connection);
     const declareQueues = vi.fn().mockRejectedValue(new Error("declaration failed"));
     vi.doMock("amqplib", () => ({ connect }));
-    vi.doMock("./queues.js", () => ({ declareQueues }));
+    vi.doMock("@jobs/shared", () => ({ declareQueues }));
 
     await import("./declare-queues.js");
 
