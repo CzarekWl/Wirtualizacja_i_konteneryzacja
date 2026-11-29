@@ -38,6 +38,32 @@ afterEach(() => {
 });
 
 describe("RabbitMQ job publisher", () => {
+  it("shares channel initialization across concurrent publishes", async () => {
+    const { channel, connection, sendToQueue } = createRabbitMocks();
+    let releaseQueueDeclaration: (() => void) | undefined;
+    channel.assertQueue.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseQueueDeclaration = () => resolve({});
+        }),
+    );
+    const publisher = createRabbitPublisher("amqp://localhost");
+
+    const first = publisher.publish(job);
+    const second = publisher.publish({ ...job, attempt: 2 });
+    await vi.waitFor(() => expect(connection.createConfirmChannel).toHaveBeenCalledOnce());
+    expect(sendToQueue).not.toHaveBeenCalled();
+    releaseQueueDeclaration?.();
+    await vi.waitFor(() => expect(sendToQueue).toHaveBeenCalledTimes(2));
+
+    sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    sendToQueue.mock.calls[1]?.[3]?.(null, {});
+    await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined]);
+    expect(connectMock).toHaveBeenCalledOnce();
+
+    await publisher.close();
+  });
+
   it("uses a confirm channel and waits for this message's confirmation", async () => {
     const { channel, connection, sendToQueue } = createRabbitMocks();
     const publisher = createRabbitPublisher("amqp://localhost");
@@ -77,6 +103,44 @@ describe("RabbitMQ job publisher", () => {
     expect(sendToQueue).toHaveBeenCalledOnce();
 
     await publisher.close();
+  });
+
+  it("fails clearly when no RabbitMQ URL is configured", async () => {
+    const publisher = createRabbitPublisher(undefined);
+
+    await expect(publisher.publish(job)).rejects.toThrow("RabbitMQ URL is required");
+    await publisher.close();
+    expect(connectMock).not.toHaveBeenCalled();
+  });
+
+  it("closes cleanly if the connection attempt fails", async () => {
+    const error = new Error("connection failed");
+    connectMock.mockRejectedValueOnce(error);
+    const publisher = createRabbitPublisher("amqp://localhost");
+
+    await expect(publisher.publish(job)).rejects.toBe(error);
+    await expect(publisher.close()).resolves.toBeUndefined();
+  });
+
+  it("rejects initialization if the channel fails while queues are declared", async () => {
+    const { channel, connection } = createRabbitMocks();
+    const channelError = new Error("channel failed during setup");
+    channel.assertQueue.mockImplementationOnce(() => {
+      channel.emit("error", channelError);
+      return Promise.resolve({});
+    });
+    const publisher = createRabbitPublisher("amqp://localhost");
+    const logError = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(publisher.publish(job)).rejects.toThrow("RabbitMQ publishing channel failed");
+    expect(logError).toHaveBeenCalledExactlyOnceWith(
+      "RabbitMQ publishing channel error",
+      channelError,
+    );
+    expect(connection.createConfirmChannel).toHaveBeenCalledOnce();
+
+    await publisher.close();
+    expect(connection.close).toHaveBeenCalledOnce();
   });
 
   it("rejects pending and future publishes when the channel closes", async () => {

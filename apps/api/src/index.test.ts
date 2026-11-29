@@ -9,6 +9,23 @@ interface TestClient {
   release(destroy?: boolean): void;
 }
 
+async function withTemporaryServer(
+  app: ReturnType<typeof createApp>,
+  action: (baseUrl: string) => Promise<void>,
+): Promise<void> {
+  const testServer = app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => testServer.once("listening", resolve));
+  const address = testServer.address() as AddressInfo;
+
+  try {
+    await action(`http://127.0.0.1:${address.port}`);
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      testServer.close((error) => (error ? reject(error) : resolve()));
+    });
+  }
+}
+
 describe("API endpoints", () => {
   let server: Server;
   let baseUrl: string;
@@ -145,6 +162,40 @@ describe("API endpoints", () => {
     expect(body).not.toContain("RabbitMQ");
   });
 
+  it("supports a function publisher and job creation without a publisher", async () => {
+    const functionPublisher = vi.fn<(message: unknown) => Promise<void>>().mockResolvedValue();
+    const functionPublisherApp = createApp({ connect, query: insertJob }, functionPublisher);
+
+    await withTemporaryServer(functionPublisherApp, async (url) => {
+      const response = await fetch(`${url}/jobs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(sumJob),
+      });
+
+      expect(response.status).toBe(202);
+      expect(functionPublisher).toHaveBeenCalledExactlyOnceWith({
+        version: 1,
+        jobId: createdJob.id,
+        attempt: 1,
+        ...sumJob,
+      });
+    });
+
+    const appWithoutPublisher = createApp({ connect, query: insertJob });
+    await withTemporaryServer(appWithoutPublisher, async (url) => {
+      const response = await fetch(`${url}/jobs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(sumJob),
+      });
+
+      expect(response.status).toBe(202);
+      expect(await response.json()).toEqual(createdJob);
+    });
+    expect(insertJob).toHaveBeenCalledTimes(2);
+  });
+
   it("accepts a maximum-length CSV that exceeds the default JSON limit", async () => {
     const payload = { csv: "☃".repeat(200_000) };
     const response = await postJob({ type: "csv_stats", payload });
@@ -160,6 +211,23 @@ describe("API endpoints", () => {
     expect(response.status).toBe(413);
     expect(await response.json()).toEqual({ error: "Request body too large" });
     expect(insertJob).not.toHaveBeenCalled();
+  });
+
+  it("handles parser errors before route matching without a route context", async () => {
+    using warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const response = await fetch(`${baseUrl}/health`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"invalid":}',
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Invalid request body" });
+    expect(warning).toHaveBeenCalledExactlyOnceWith("Invalid request body", {
+      method: "POST",
+      route: undefined,
+      status: 400,
+    });
   });
 
   it("returns safe JSON for malformed JSON without logging request content", async () => {

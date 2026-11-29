@@ -20,16 +20,11 @@ export function createRabbitPublisher(url: string | undefined): JobPublisher {
     if (channelPromise) {
       return channelPromise;
     }
-    if (channel) {
-      return Promise.resolve(channel);
-    }
     channelPromise = (async () => {
       if (!url) {
         throw new Error("RabbitMQ URL is required");
       }
-      if (!connectionPromise) {
-        connectionPromise = connect(url);
-      }
+      connectionPromise = connect(url);
       connection = await connectionPromise;
       const confirmChannel = await connection.createConfirmChannel();
       channel = confirmChannel;
