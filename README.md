@@ -123,7 +123,6 @@ curl --request POST http://localhost:3000/jobs \
   --data '{"type":"sum","payload":{"numbers":[1,2,3]}}'
 ```
 
-
 ## Scripts
 
 ```sh
