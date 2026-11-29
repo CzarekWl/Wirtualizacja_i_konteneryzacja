@@ -179,6 +179,36 @@ describe("RabbitMQ job publisher", () => {
     expect(connection.close).toHaveBeenCalledOnce();
   });
 
+  it("closes a channel after queue declaration fails and preserves the declaration error", async () => {
+    const { channel, connection } = createRabbitMocks();
+    const retrySendToQueue = vi.fn<ConfirmChannel["sendToQueue"]>().mockReturnValue(false);
+    const retryChannel = Object.assign(new EventEmitter(), {
+      assertQueue: vi.fn().mockResolvedValue({}),
+      sendToQueue: retrySendToQueue,
+      close: vi.fn().mockResolvedValue(undefined),
+    });
+    const declarationError = new Error("queue declaration failed");
+    channel.assertQueue.mockRejectedValueOnce(declarationError);
+    channel.close.mockRejectedValueOnce(new Error("channel was already unusable"));
+    connection.createConfirmChannel
+      .mockResolvedValueOnce(channel)
+      .mockResolvedValueOnce(retryChannel);
+    const publisher = createRabbitPublisher("amqp://localhost");
+
+    await expect(publisher.publish(job)).rejects.toBe(declarationError);
+    expect(channel.close).toHaveBeenCalledOnce();
+
+    const retry = publisher.publish({ ...job, attempt: 2 });
+    await vi.waitFor(() => expect(retrySendToQueue).toHaveBeenCalledOnce());
+    retrySendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await expect(retry).resolves.toBeUndefined();
+    expect(connection.createConfirmChannel).toHaveBeenCalledTimes(2);
+    expect(connectMock).toHaveBeenCalledOnce();
+
+    await publisher.close();
+    expect(connection.close).toHaveBeenCalledOnce();
+  });
+
   it("recreates a closed channel and ignores events from its predecessor", async () => {
     const { channel, connection, sendToQueue } = createRabbitMocks();
     const nextSendToQueue = vi.fn<ConfirmChannel["sendToQueue"]>().mockReturnValue(false);
@@ -357,5 +387,141 @@ describe("RabbitMQ job publisher", () => {
     rejectConnection(error);
     await expect(publication).rejects.toBe(error);
     await expect(closing).resolves.toBeUndefined();
+  });
+
+  it("does not create a channel when shutdown races with connection initialization", async () => {
+    const connection = Object.assign(new EventEmitter(), {
+      createConfirmChannel: vi.fn(),
+      close: vi.fn().mockResolvedValue(undefined),
+    });
+    let resolveConnection: (value: typeof connection) => void = () => {};
+    const pendingConnection = new Promise<typeof connection>((resolve) => {
+      resolveConnection = resolve;
+    });
+    connectMock.mockReturnValueOnce(pendingConnection);
+    const publisher = createRabbitPublisher("amqp://localhost");
+    const publication = publisher.publish(job);
+    await vi.waitFor(() => expect(connectMock).toHaveBeenCalledOnce());
+
+    const closing = publisher.close();
+    const subsequentPublication = publisher.publish(job);
+    await expect(subsequentPublication).rejects.toThrow("RabbitMQ publisher is closed");
+    resolveConnection(connection);
+
+    await expect(publication).rejects.toThrow("RabbitMQ publisher is closed");
+    await expect(closing).resolves.toBeUndefined();
+    expect(connection.createConfirmChannel).not.toHaveBeenCalled();
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(connectMock).toHaveBeenCalledOnce();
+  });
+
+  it("closes a channel created after shutdown begins", async () => {
+    const { channel, connection } = createRabbitMocks();
+    let resolveChannel: (value: typeof channel) => void = () => {};
+    const pendingChannel = new Promise<typeof channel>((resolve) => {
+      resolveChannel = resolve;
+    });
+    connection.createConfirmChannel.mockReturnValueOnce(pendingChannel);
+    const publisher = createRabbitPublisher("amqp://localhost");
+    const publication = publisher.publish(job);
+
+    await vi.waitFor(() => expect(connection.createConfirmChannel).toHaveBeenCalledOnce());
+    const closing = publisher.close();
+    resolveChannel(channel);
+
+    await expect(publication).rejects.toThrow("RabbitMQ publisher is closed");
+    await expect(closing).resolves.toBeUndefined();
+    expect(channel.close).toHaveBeenCalledOnce();
+    expect(channel.assertQueue).not.toHaveBeenCalled();
+    expect(connection.close).toHaveBeenCalledOnce();
+  });
+
+  it("closes an initializing channel and settles publication during shutdown", async () => {
+    const { channel, connection } = createRabbitMocks();
+    let rejectDeclaration: (error: Error) => void = () => {};
+    const declarationError = new Error("channel closed during queue declaration");
+    const cleanupError = new Error("channel close failed");
+    channel.assertQueue.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectDeclaration = reject;
+        }),
+    );
+    channel.close.mockImplementationOnce(() => {
+      rejectDeclaration(declarationError);
+      return Promise.reject(cleanupError);
+    });
+    const publisher = createRabbitPublisher("amqp://localhost");
+    const publication = publisher.publish(job);
+
+    await vi.waitFor(() => expect(channel.assertQueue).toHaveBeenCalledOnce());
+    const closing = publisher.close();
+
+    await expect(publication).rejects.toBe(declarationError);
+    await expect(closing).rejects.toBe(cleanupError);
+    await expect(publisher.publish(job)).rejects.toThrow("RabbitMQ publisher is closed");
+    expect(channel.close).toHaveBeenCalledOnce();
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(connectMock).toHaveBeenCalledOnce();
+  });
+
+  it("checks shutdown again before publishing on an initialized channel", async () => {
+    const { channel, connection, sendToQueue } = createRabbitMocks();
+    const publisher = createRabbitPublisher("amqp://localhost");
+    const initialPublication = publisher.publish(job);
+
+    await vi.waitFor(() => expect(sendToQueue).toHaveBeenCalledOnce());
+    sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await expect(initialPublication).resolves.toBeUndefined();
+
+    const latePublication = publisher.publish({ ...job, attempt: 2 });
+    const closing = publisher.close();
+
+    await expect(latePublication).rejects.toThrow("RabbitMQ publisher is closed");
+    await expect(closing).resolves.toBeUndefined();
+    expect(sendToQueue).toHaveBeenCalledOnce();
+    expect(connection.createConfirmChannel).toHaveBeenCalledOnce();
+    expect(channel.close).toHaveBeenCalledOnce();
+    expect(connection.close).toHaveBeenCalledOnce();
+  });
+
+  it("attempts connection cleanup and aggregates close failures", async () => {
+    const channelError = new Error("channel close failed");
+    const connectionError = new Error("connection close failed");
+    const { channel, connection, sendToQueue } = createRabbitMocks();
+    channel.close.mockRejectedValueOnce(channelError);
+    connection.close.mockRejectedValueOnce(connectionError);
+    const publisher = createRabbitPublisher("amqp://localhost");
+    const publication = publisher.publish(job);
+
+    await vi.waitFor(() => expect(sendToQueue).toHaveBeenCalledOnce());
+    sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await expect(publication).resolves.toBeUndefined();
+
+    await expect(publisher.close()).rejects.toMatchObject({
+      errors: [channelError, connectionError],
+    });
+    expect(channel.close).toHaveBeenCalledOnce();
+    expect(connection.close).toHaveBeenCalledOnce();
+  });
+
+  it("rejects pending publications after close and performs cleanup only once", async () => {
+    const { channel, connection, sendToQueue } = createRabbitMocks();
+    const publisher = createRabbitPublisher("amqp://localhost");
+    const publication = publisher.publish(job);
+
+    await vi.waitFor(() => expect(sendToQueue).toHaveBeenCalledOnce());
+    const firstClose = publisher.close();
+    const secondClose = publisher.close();
+
+    expect(secondClose).toBe(firstClose);
+    await expect(publication).rejects.toThrow("RabbitMQ publisher is closed");
+    await Promise.all([firstClose, secondClose]);
+    await expect(publisher.publish(job)).rejects.toThrow("RabbitMQ publisher is closed");
+
+    expect(connectMock).toHaveBeenCalledOnce();
+    expect(connection.createConfirmChannel).toHaveBeenCalledOnce();
+    expect(channel.close).toHaveBeenCalledOnce();
+    expect(connection.close).toHaveBeenCalledOnce();
   });
 });
