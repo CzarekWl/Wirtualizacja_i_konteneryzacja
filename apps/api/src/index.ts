@@ -3,6 +3,7 @@ import { pathToFileURL } from "node:url";
 import { SHARED_PACKAGE_NAME } from "@jobs/shared";
 import { createApp } from "./app.js";
 import { createPool } from "./database.js";
+import { createRabbitPublisher } from "./rabbitmq.js";
 
 export { SHARED_PACKAGE_NAME };
 export const SERVICE_NAME = "@jobs/api";
@@ -14,7 +15,13 @@ export function startServer() {
   }
 
   const pool = createPool(connectionString);
-  const app = createApp(pool);
+  const rabbitMqUrl =
+    process.env.RABBITMQ_URL ??
+    (process.env.RABBITMQ_USER && process.env.RABBITMQ_PASSWORD
+      ? `amqp://${encodeURIComponent(process.env.RABBITMQ_USER)}:${encodeURIComponent(process.env.RABBITMQ_PASSWORD)}@localhost:5672`
+      : undefined);
+  const publisher = createRabbitPublisher(rabbitMqUrl);
+  const app = createApp(pool, publisher);
   const port = Number(process.env.PORT ?? 3000);
   const server = app.listen(port, () => {
     console.info(`API listening on port ${port}`);
@@ -37,6 +44,10 @@ export function startServer() {
 
       void pool.end().catch(() => {
         console.error("Failed to close database connection pool");
+        process.exitCode = 1;
+      });
+      void publisher.close().catch(() => {
+        console.error("Failed to close RabbitMQ connection");
         process.exitCode = 1;
       });
     });

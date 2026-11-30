@@ -1,9 +1,8 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
-import { QUEUES, type JobMessage } from "@jobs/shared";
+import { declareQueues, publishJob, QUEUES, type JobMessage } from "@jobs/shared";
 import type { ConfirmChannel } from "amqplib";
 import { describe, expect, it, vi } from "vitest";
-import { declareQueues, publishJob } from "./queues.js";
 
 const job: JobMessage = {
   version: 1,
@@ -53,9 +52,11 @@ describe("RabbitMQ queues", () => {
         expect.any(Function),
       );
       expect(channel.listenerCount("error")).toBe(1);
+      expect(channel.listenerCount("close")).toBe(1);
       sendToQueue.mock.calls[0][3]?.(null, {});
       await expect(publication).resolves.toBeUndefined();
-      expect(channel.listenerCount("error")).toBe(0);
+      expect(channel.listenerCount("error")).toBe(1);
+      expect(channel.listenerCount("close")).toBe(1);
     },
   );
 
@@ -68,10 +69,12 @@ describe("RabbitMQ queues", () => {
     sendToQueue.mock.calls[1][3]?.(null, {});
     await expect(second).resolves.toBeUndefined();
     expect(channel.listenerCount("error")).toBe(1);
+    expect(channel.listenerCount("close")).toBe(1);
 
     sendToQueue.mock.calls[0][3]?.(error, {});
     await expect(first).rejects.toBe(error);
-    expect(channel.listenerCount("error")).toBe(0);
+    expect(channel.listenerCount("error")).toBe(1);
+    expect(channel.listenerCount("close")).toBe(1);
   });
 
   it("rejects outstanding publishes when the channel emits an error", async () => {
@@ -85,17 +88,30 @@ describe("RabbitMQ queues", () => {
     sendToQueue.mock.calls[0][3]?.(new Error("channel closed"), {});
     await expect(first).rejects.toBe(error);
     await expect(second).rejects.toBe(error);
-    expect(channel.listenerCount("error")).toBe(0);
+    expect(channel.listenerCount("error")).toBe(1);
+    expect(channel.listenerCount("close")).toBe(1);
   });
 
-  it("rejects when the client fails a confirmation on channel closure", async () => {
+  it("rejects pending publications when the channel closes before confirmation", async () => {
     const { channel, sendToQueue } = createChannel();
     const publication = publishJob(channel, QUEUES.JOBS, job);
-    const error = new Error("channel closed");
 
-    sendToQueue.mock.calls[0][3]?.(error, {});
+    channel.emit("close");
+    await expect(publication).rejects.toThrow("RabbitMQ publishing channel closed");
+    sendToQueue.mock.calls[0][3]?.(null, {});
+    expect(channel.listenerCount("error")).toBe(1);
+    expect(channel.listenerCount("close")).toBe(1);
+  });
+
+  it("rejects future publications after a channel failure", async () => {
+    const { channel, sendToQueue } = createChannel();
+    const publication = publishJob(channel, QUEUES.JOBS, job);
+    const error = new Error("Channel failed");
+
+    channel.emit("error", error);
     await expect(publication).rejects.toBe(error);
-    expect(channel.listenerCount("error")).toBe(0);
+    await expect(publishJob(channel, QUEUES.JOBS, job)).rejects.toBe(error);
+    expect(sendToQueue).toHaveBeenCalledOnce();
   });
 
   it("rejects and cleans up when sending on a closed channel throws", async () => {
@@ -106,6 +122,7 @@ describe("RabbitMQ queues", () => {
     });
 
     await expect(publishJob(channel, QUEUES.JOBS, job)).rejects.toBe(error);
-    expect(channel.listenerCount("error")).toBe(0);
+    expect(channel.listenerCount("error")).toBe(1);
+    expect(channel.listenerCount("close")).toBe(1);
   });
 });

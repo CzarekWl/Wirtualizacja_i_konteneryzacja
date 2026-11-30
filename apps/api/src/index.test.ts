@@ -1,11 +1,29 @@
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { JobMessage } from "@jobs/shared";
 import { createApp } from "./app.js";
 
 interface TestClient {
   query(statement: string): Promise<unknown>;
   release(destroy?: boolean): void;
+}
+
+async function withTemporaryServer(
+  app: ReturnType<typeof createApp>,
+  action: (baseUrl: string) => Promise<void>,
+): Promise<void> {
+  const testServer = app.listen(0, "127.0.0.1");
+  await new Promise<void>((resolve) => testServer.once("listening", resolve));
+  const address = testServer.address() as AddressInfo;
+
+  try {
+    await action(`http://127.0.0.1:${address.port}`);
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      testServer.close((error) => (error ? reject(error) : resolve()));
+    });
+  }
 }
 
 describe("API endpoints", () => {
@@ -18,6 +36,7 @@ describe("API endpoints", () => {
     >();
   const release = vi.fn<(destroy?: boolean) => void>();
   const connect = vi.fn<() => Promise<TestClient>>();
+  const publish = vi.fn<(message: unknown) => Promise<void>>();
   const sumJob = { type: "sum", payload: { numbers: [1, 2] } };
   const createdJob = { id: "94c1923a-5361-4230-9904-5949ec415ad4", status: "pending" };
   const fullJob = {
@@ -46,7 +65,7 @@ describe("API endpoints", () => {
   }
 
   beforeAll(async () => {
-    const app = createApp({ connect, query: insertJob });
+    const app = createApp({ connect, query: insertJob }, { publish, close: vi.fn(async () => {}) });
     app.set("env", "production");
     server = app.listen(0, "127.0.0.1");
     await new Promise<void>((resolve) => server.once("listening", resolve));
@@ -58,6 +77,7 @@ describe("API endpoints", () => {
   beforeEach(() => {
     query.mockReset();
     insertJob.mockReset().mockResolvedValue({ rows: [createdJob] });
+    publish.mockReset().mockResolvedValue();
     release.mockReset();
     connect.mockReset().mockResolvedValue({ query, release });
   });
@@ -83,8 +103,131 @@ describe("API endpoints", () => {
       "INSERT INTO jobs (type, payload, status) VALUES ($1, $2, 'pending') RETURNING id, status",
       ["sum", JSON.stringify(sumJob.payload)],
     );
+    expect(publish).toHaveBeenCalledExactlyOnceWith({
+      version: 1,
+      jobId: createdJob.id,
+      attempt: 1,
+      ...sumJob,
+    });
+    expect(insertJob.mock.invocationCallOrder[0]).toBeLessThan(
+      publish.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
+    );
     expect(response.status).toBe(202);
     expect(await response.json()).toEqual(createdJob);
+  });
+
+  it("validates the RabbitMQ message using JobMessage.parse before publishing", async () => {
+    const parse = vi.spyOn(JobMessage, "parse");
+
+    const response = await postJob(sumJob);
+
+    expect(parse).toHaveBeenCalledExactlyOnceWith({
+      version: 1,
+      jobId: createdJob.id,
+      attempt: 1,
+      ...sumJob,
+    });
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(202);
+    parse.mockRestore();
+  });
+
+  it("does not publish a message when the database insert fails", async () => {
+    insertJob.mockRejectedValueOnce(new Error("database unavailable"));
+
+    const response = await postJob(sumJob);
+
+    expect(response.status).toBe(500);
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("does not publish an invalid job message", async () => {
+    insertJob.mockResolvedValueOnce({ rows: [{ id: "not-a-uuid", status: "pending" }] });
+
+    const response = await postJob(sumJob);
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: "Failed to create job" });
+    expect(publish).not.toHaveBeenCalled();
+  });
+
+  it("returns a generic 500 response when RabbitMQ publishing fails", async () => {
+    const jobStatuses = new Map<string, string>();
+    insertJob.mockImplementation((statement, values) => {
+      if (statement.startsWith("INSERT INTO jobs")) {
+        jobStatuses.set(createdJob.id, "pending");
+        return Promise.resolve({ rows: [createdJob] });
+      }
+      if (statement.startsWith("UPDATE jobs")) {
+        const [id] = values;
+        if (id && jobStatuses.get(id) === "pending") {
+          jobStatuses.set(id, "failed");
+        }
+      }
+      return Promise.resolve({ rows: [] });
+    });
+    publish.mockRejectedValueOnce(new Error("private RabbitMQ credentials"));
+
+    const response = await postJob(sumJob);
+    const body = await response.text();
+
+    expect(response.status).toBe(500);
+    expect(body).toBe('{"error":"Failed to create job"}');
+    expect(body).not.toContain("RabbitMQ");
+    expect(insertJob).toHaveBeenNthCalledWith(
+      2,
+      "UPDATE jobs SET status = 'failed', error = $2, finished_at = now() WHERE id = $1 AND status = 'pending'",
+      [createdJob.id, "RabbitMQ publication failed or its confirmation was lost"],
+    );
+    expect(jobStatuses.get(createdJob.id)).toBe("failed");
+  });
+
+  it("allows later jobs after a publish failure and preserves the successful response", async () => {
+    publish.mockRejectedValueOnce(new Error("connection failed")).mockResolvedValueOnce(undefined);
+
+    const failedResponse = await postJob(sumJob);
+    const recoveredResponse = await postJob(sumJob);
+
+    expect(failedResponse.status).toBe(500);
+    expect(await failedResponse.json()).toEqual({ error: "Failed to create job" });
+    expect(recoveredResponse.status).toBe(202);
+    expect(await recoveredResponse.json()).toEqual(createdJob);
+    expect(insertJob).toHaveBeenCalledTimes(3);
+    expect(publish).toHaveBeenCalledTimes(2);
+  });
+
+  it("supports a function publisher and job creation without a publisher", async () => {
+    const functionPublisher = vi.fn<(message: unknown) => Promise<void>>().mockResolvedValue();
+    const functionPublisherApp = createApp({ connect, query: insertJob }, functionPublisher);
+
+    await withTemporaryServer(functionPublisherApp, async (url) => {
+      const response = await fetch(`${url}/jobs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(sumJob),
+      });
+
+      expect(response.status).toBe(202);
+      expect(functionPublisher).toHaveBeenCalledExactlyOnceWith({
+        version: 1,
+        jobId: createdJob.id,
+        attempt: 1,
+        ...sumJob,
+      });
+    });
+
+    const appWithoutPublisher = createApp({ connect, query: insertJob });
+    await withTemporaryServer(appWithoutPublisher, async (url) => {
+      const response = await fetch(`${url}/jobs`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(sumJob),
+      });
+
+      expect(response.status).toBe(202);
+      expect(await response.json()).toEqual(createdJob);
+    });
+    expect(insertJob).toHaveBeenCalledTimes(2);
   });
 
   it("accepts a maximum-length CSV that exceeds the default JSON limit", async () => {
@@ -102,6 +245,23 @@ describe("API endpoints", () => {
     expect(response.status).toBe(413);
     expect(await response.json()).toEqual({ error: "Request body too large" });
     expect(insertJob).not.toHaveBeenCalled();
+  });
+
+  it("handles parser errors before route matching without a route context", async () => {
+    using warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const response = await fetch(`${baseUrl}/health`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: '{"invalid":}',
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "Invalid request body" });
+    expect(warning).toHaveBeenCalledExactlyOnceWith("Invalid request body", {
+      method: "POST",
+      route: undefined,
+      status: 400,
+    });
   });
 
   it("returns safe JSON for malformed JSON without logging request content", async () => {

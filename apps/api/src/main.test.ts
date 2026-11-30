@@ -1,9 +1,11 @@
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const { Pool, poolEnd, poolOn } = vi.hoisted(() => ({
+const { Pool, poolEnd, poolOn, publisherClose, publisherFactory } = vi.hoisted(() => ({
   poolEnd: vi.fn<() => Promise<void>>().mockResolvedValue(),
   poolOn: vi.fn<(event: string, listener: (error: Error) => void) => void>(),
+  publisherClose: vi.fn<() => Promise<void>>().mockResolvedValue(),
+  publisherFactory: vi.fn<(url: string | undefined) => void>(),
   Pool: vi.fn(
     class MockPool {
       on = poolOn;
@@ -13,11 +15,23 @@ const { Pool, poolEnd, poolOn } = vi.hoisted(() => ({
 }));
 
 vi.mock("pg", () => ({ Pool }));
+vi.mock("./rabbitmq.js", () => ({
+  createRabbitPublisher: (url: string | undefined) => {
+    publisherFactory(url);
+    return {
+      publish: vi.fn().mockResolvedValue(undefined),
+      close: publisherClose,
+    };
+  },
+}));
 
 import { startServer } from "./index.js";
 
 const originalPort = process.env.PORT;
 const originalDatabaseUrl = process.env.DATABASE_URL;
+const originalRabbitMqUrl = process.env.RABBITMQ_URL;
+const originalRabbitMqUser = process.env.RABBITMQ_USER;
+const originalRabbitMqPassword = process.env.RABBITMQ_PASSWORD;
 const originalArgv = process.argv;
 const originalExitCode = process.exitCode;
 
@@ -35,6 +49,24 @@ afterEach(() => {
     delete process.env.DATABASE_URL;
   } else {
     process.env.DATABASE_URL = originalDatabaseUrl;
+  }
+
+  if (originalRabbitMqUrl === undefined) {
+    delete process.env.RABBITMQ_URL;
+  } else {
+    process.env.RABBITMQ_URL = originalRabbitMqUrl;
+  }
+
+  if (originalRabbitMqUser === undefined) {
+    delete process.env.RABBITMQ_USER;
+  } else {
+    process.env.RABBITMQ_USER = originalRabbitMqUser;
+  }
+
+  if (originalRabbitMqPassword === undefined) {
+    delete process.env.RABBITMQ_PASSWORD;
+  } else {
+    process.env.RABBITMQ_PASSWORD = originalRabbitMqPassword;
   }
 
   vi.resetModules();
@@ -99,6 +131,64 @@ describe("API server startup", () => {
     expect(poolEnd).toHaveBeenCalledTimes(1);
   });
 
+  it("uses RabbitMQ URL overrides or builds a URL from available credentials", async () => {
+    const cases = [
+      {
+        url: "amqp://override",
+        user: "ignored",
+        password: "ignored",
+        expected: "amqp://override",
+      },
+      {
+        url: undefined,
+        user: "jobs user",
+        password: "p@ss",
+        expected: "amqp://jobs%20user:p%40ss@localhost:5672",
+      },
+      { url: undefined, user: undefined, password: "p@ss", expected: undefined },
+      { url: undefined, user: "jobs", password: undefined, expected: undefined },
+    ];
+
+    for (const { url, user, password, expected } of cases) {
+      process.env.PORT = "0";
+      process.env.DATABASE_URL = "postgresql://jobs:jobs@127.0.0.1:5432/jobs";
+      if (url === undefined) {
+        delete process.env.RABBITMQ_URL;
+      } else {
+        process.env.RABBITMQ_URL = url;
+      }
+      if (user === undefined) {
+        delete process.env.RABBITMQ_USER;
+      } else {
+        process.env.RABBITMQ_USER = user;
+      }
+      if (password === undefined) {
+        delete process.env.RABBITMQ_PASSWORD;
+      } else {
+        process.env.RABBITMQ_PASSWORD = password;
+      }
+
+      publisherFactory.mockClear();
+      const { server, shutdown } = startServer();
+      try {
+        if (!server.listening) {
+          await new Promise<void>((resolve) => server.once("listening", resolve));
+        }
+        expect(publisherFactory).toHaveBeenCalledExactlyOnceWith(expected);
+
+        const closed = new Promise<void>((resolve) => server.once("close", resolve));
+        shutdown();
+        await closed;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      } finally {
+        if (server.listening) {
+          shutdown();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+      }
+    }
+  });
+
   it("logs a server close failure and still closes the pool", async () => {
     process.env.PORT = "0";
     process.env.DATABASE_URL = "postgresql://jobs:jobs@127.0.0.1:5432/jobs";
@@ -141,6 +231,35 @@ describe("API server startup", () => {
       await new Promise<void>((resolve) => setImmediate(resolve));
 
       expect(consoleError).toHaveBeenCalledWith("Failed to close database connection pool");
+      expect(process.exitCode).toBe(1);
+    } finally {
+      consoleError.mockRestore();
+      if (server.listening) {
+        shutdown();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  });
+
+  it("logs a RabbitMQ close failure and sets the process exit code", async () => {
+    process.env.PORT = "0";
+    process.env.DATABASE_URL = "postgresql://jobs:jobs@127.0.0.1:5432/jobs";
+    publisherClose.mockRejectedValueOnce(new Error("RabbitMQ close failure"));
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { server, shutdown } = startServer();
+
+    if (!server.listening) {
+      await new Promise<void>((resolve) => server.once("listening", resolve));
+    }
+
+    const closed = new Promise<void>((resolve) => server.once("close", resolve));
+    try {
+      shutdown();
+      await closed;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(publisherClose).toHaveBeenCalledOnce();
+      expect(consoleError).toHaveBeenCalledWith("Failed to close RabbitMQ connection");
       expect(process.exitCode).toBe(1);
     } finally {
       consoleError.mockRestore();
