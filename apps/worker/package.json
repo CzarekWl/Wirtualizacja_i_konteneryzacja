@@ -13,10 +13,12 @@
   },
   "dependencies": {
     "@jobs/shared": "workspace:*",
-    "amqplib": "^2.4.2"
+    "amqplib": "^2.4.2",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "catalog:",
+    "@types/pg": "^8.23.1",
     "tsx": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:"

@@ -38,7 +38,7 @@ docker compose up -d
 ```
 
 The pnpm start scripts do not load `.env`. Load it into the shell before
-running the API so it uses the same credentials as PostgreSQL:
+running the API or worker so they use the same credentials as PostgreSQL:
 
 ```sh
 set -a
@@ -63,6 +63,24 @@ pnpm dev:worker
 ```
 
 Each command starts its own shared watcher.
+
+## Worker delivery behavior
+
+The worker requires `DATABASE_URL` and either `RABBITMQ_URL` or the local
+`RABBITMQ_USER` and `RABBITMQ_PASSWORD` credentials. It verifies PostgreSQL
+connectivity, declares the shared queues, and consumes `jobs` one message at a time.
+
+- Malformed JSON or messages that fail the `JobMessage` schema are rejected with
+  `nack` and `requeue: false`. With the current `jobs` queue declaration,
+  RabbitMQ discards these messages because the queue has no dead-letter
+  exchange. They do not appear in `jobs.dead` and are not redelivered.
+- A valid job without a registered handler pauses the consumer. The worker
+  waits for RabbitMQ to confirm cancellation, then requeues the job and leaves
+  its database status unchanged. Start a worker with the appropriate handler
+  to process the queued job.
+- A registered handler must finish successfully before the worker acknowledges
+  the message. Unexpected consumer failures close the connection, allowing
+  RabbitMQ to requeue any unsettled delivery.
 
 ## API examples
 
