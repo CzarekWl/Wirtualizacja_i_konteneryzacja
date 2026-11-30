@@ -121,20 +121,25 @@ describe("worker", () => {
     },
   );
 
-  it("waits for cancellation before requeueing a job with no handler", async () => {
-    const { start, receive, shutdown, channel } = fixture();
+  it("cancels consumption, requeues a job with no handler, and shuts down with an error", async () => {
+    const { start, receive, channel, connection, pool } = fixture();
     const cancelled = Promise.withResolvers<void>();
     channel.cancel.mockReturnValue(cancelled.promise);
-    const running = start();
+    const failed = expect(start()).rejects.toThrow(
+      'No handler registered for job type "sum". Job requeued.',
+    );
     const message = delivery();
     (await receive)(message);
 
     expect(channel.cancel).toHaveBeenCalledExactlyOnceWith("worker");
     expect(channel.nack).not.toHaveBeenCalled();
+    expect(connection.close).not.toHaveBeenCalled();
     cancelled.resolve();
-    await vi.waitFor(() => {
-      expect(channel.nack).toHaveBeenCalledExactlyOnceWith(message, false, true);
-    });
+    await failed;
+    expect(channel.nack).toHaveBeenCalledExactlyOnceWith(message, false, true);
+    expect(channel.nack).toHaveBeenCalledBefore(connection.close);
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
     expect(channel.consume).toHaveBeenCalledOnce();
     expect(channel.ack).not.toHaveBeenCalled();
     expect(console.info).toHaveBeenCalledExactlyOnceWith("Received job", {
@@ -142,8 +147,6 @@ describe("worker", () => {
       type: "sum",
       attempt: 1,
     });
-    shutdown.abort();
-    await running;
   });
 
   it("acks a job only after its configured handler succeeds", async () => {

@@ -1,6 +1,6 @@
 import process from "node:process";
 import { pathToFileURL } from "node:url";
-import { runWorker } from "./worker.js";
+import { MissingJobHandlerError, runWorker } from "./worker.js";
 
 export { SHARED_PACKAGE_NAME } from "@jobs/shared";
 
@@ -28,8 +28,12 @@ async function main(): Promise<void> {
   process.once("SIGTERM", onSignal);
   try {
     await runWorker({ databaseUrl: DATABASE_URL, rabbitMqUrl, signal: shutdown.signal });
-  } catch {
-    console.error("Worker stopped after a connection, initialization, or message handling failure");
+  } catch (error) {
+    console.error(
+      error instanceof MissingJobHandlerError
+        ? error.message
+        : "Worker stopped after a connection, initialization, or message handling failure",
+    );
     process.exitCode = 1;
   } finally {
     process.removeListener("SIGINT", onSignal);

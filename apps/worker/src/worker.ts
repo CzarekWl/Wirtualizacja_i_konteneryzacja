@@ -16,6 +16,12 @@ interface WorkerOptions {
   handlers?: JobHandlers;
 }
 
+export class MissingJobHandlerError extends Error {
+  constructor(type: JobMessage["type"]) {
+    super(`No handler registered for job type "${type}". Job requeued.`);
+  }
+}
+
 function parseJob(message: ConsumeMessage) {
   try {
     return JobMessage.safeParse(JSON.parse(message.content.toString("utf8")));
@@ -51,7 +57,7 @@ async function consumeJob(
   // With prefetch(1), the unacknowledged delivery occupies the only slot until cancellation.
   await channel.cancel(message.fields.consumerTag);
   channel.nack(message, false, true);
-  console.warn("Job consumer paused because the job has no handler", { type: job.type });
+  throw new MissingJobHandlerError(job.type);
 }
 
 export async function runWorker({
@@ -65,9 +71,9 @@ export async function runWorker({
   }
 
   const pool = new Pool({ connectionString: databaseUrl, connectionTimeoutMillis: 5_000 });
-  const stop = Promise.withResolvers<string | undefined>();
+  const stop = Promise.withResolvers<Error | undefined>();
   const onAbort = () => stop.resolve(undefined);
-  const fail = (reason: string) => stop.resolve(reason);
+  const fail = (reason: string) => stop.resolve(new Error(reason));
   const onDatabaseError = () => fail("PostgreSQL connection error");
   let connection: ChannelModel | undefined;
   let connectionClosed = false;
@@ -116,9 +122,13 @@ export async function runWorker({
         }
 
         if (!closing && !signal.aborted) {
-          void consumeJob(channel, message, pool, handlers).catch(() =>
-            fail("Job message handling failed"),
-          );
+          void consumeJob(channel, message, pool, handlers).catch((error: unknown) => {
+            if (error instanceof MissingJobHandlerError) {
+              stop.resolve(error);
+            } else {
+              fail("Job message handling failed");
+            }
+          });
         }
       },
       { noAck: false },
@@ -126,7 +136,7 @@ export async function runWorker({
 
     const failure = await stop.promise;
     if (failure) {
-      throw new Error(failure);
+      throw failure;
     }
   } finally {
     closing = true;

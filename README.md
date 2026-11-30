@@ -74,10 +74,11 @@ connectivity, declares the shared queues, and consumes `jobs` one message at a t
   `nack` and `requeue: false`. With the current `jobs` queue declaration,
   RabbitMQ discards these messages because the queue has no dead-letter
   exchange. They do not appear in `jobs.dead` and are not redelivered.
-- A valid job without a registered handler pauses the consumer. The worker
-  waits for RabbitMQ to confirm cancellation, then requeues the job and leaves
-  its database status unchanged. Start a worker with the appropriate handler
-  to process the queued job.
+- A valid job without a registered handler causes the worker to cancel its
+  subscription, requeue the job after RabbitMQ confirms cancellation, and
+  close its connections. It exits with status 1 and reports the missing handler.
+  The job's database status is unchanged. Before restarting the worker,
+  register the appropriate handler to avoid repeatedly requeuing the job.
 - A registered handler must finish successfully before the worker acknowledges
   the message. Unexpected consumer failures close the connection, allowing
   RabbitMQ to requeue any unsettled delivery.
