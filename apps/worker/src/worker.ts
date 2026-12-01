@@ -43,6 +43,17 @@ function parseJob(message: ConsumeMessage) {
   }
 }
 
+export async function claimJob(pool: Pool, jobId: string): Promise<number | undefined> {
+  const { rows } = await pool.query<{ attempts: number }>(
+    `UPDATE jobs
+     SET status = 'processing', attempts = attempts + 1, started_at = now(), error = NULL
+     WHERE id = $1 AND status = 'pending'
+     RETURNING attempts`,
+    [jobId],
+  );
+  return rows[0]?.attempts;
+}
+
 export function processSumJob(job: Extract<JobMessage, { type: "sum" }>): { sum: number } {
   const sum = job.payload.numbers.reduce((total, number) => total + number, 0);
   if (!Number.isFinite(sum)) {
@@ -109,18 +120,89 @@ async function consumeJob(
     return;
   }
 
+  const attempt = await claimJob(pool, job.jobId);
+  if (attempt === undefined) {
+    if (canSettle()) {
+      channel.ack(message);
+    }
+    return;
+  }
+
   try {
-    await processJob();
-  } catch {
+    const result = await processJob();
+    const { rows: completedRows } = await pool.query(
+      `UPDATE jobs
+       SET status = 'completed', result = $2::jsonb, error = NULL, finished_at = now()
+       WHERE id = $1 AND status = 'processing'
+       RETURNING id`,
+      [job.jobId, result === undefined ? null : JSON.stringify(result)],
+    );
+    if (completedRows.length === 0) {
+      throw new Error(`Job ${job.jobId} could not be marked completed`);
+    }
+  } catch (error) {
+    const retry = attempt < MAX_JOB_ATTEMPTS;
+    const queue = retry ? QUEUES.RETRY : QUEUES.DEAD;
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    console.warn("Job handler failed", { jobId: job.jobId, attempt, queue });
+
+    if (retry || !canSettle()) {
+      const { rows } = await pool.query(
+        `UPDATE jobs
+         SET status = 'pending', error = $2
+         WHERE id = $1 AND status = 'processing' AND attempts = $3
+         RETURNING id`,
+        [job.jobId, errorMessage, attempt],
+      );
+      if (rows.length === 0) {
+        throw new Error(`Job ${job.jobId} could not be released for retry`, { cause: error });
+      }
+    }
     if (!canSettle()) {
       return;
     }
-    const retry = job.attempt < MAX_JOB_ATTEMPTS;
-    const queue = retry ? QUEUES.RETRY : QUEUES.DEAD;
-    console.warn("Job handler failed", { jobId: job.jobId, attempt: job.attempt, queue });
-    await publishJob(channel, queue, retry ? { ...job, attempt: job.attempt + 1 } : job, {
-      mandatory: true,
-    });
+
+    try {
+      await publishJob(
+        channel,
+        queue,
+        retry ? { ...job, attempt: attempt + 1 } : { ...job, attempt },
+        { mandatory: true },
+      );
+    } catch (publishError) {
+      if (!retry) {
+        const { rows } = await pool.query(
+          `UPDATE jobs
+           SET status = 'pending', error = $2
+           WHERE id = $1 AND status = 'processing' AND attempts = $3
+           RETURNING id`,
+          [job.jobId, errorMessage, attempt],
+        );
+        if (rows.length === 0) {
+          throw new Error(`Job ${job.jobId} could not be released after publication failure`, {
+            cause: publishError,
+          });
+        }
+      }
+      throw publishError;
+    }
+
+    if (!retry) {
+      const { rows } = await pool.query(
+        `UPDATE jobs
+         SET status = 'failed', error = $2, finished_at = now()
+         WHERE id = $1 AND status = 'processing' AND attempts = $3
+         RETURNING id`,
+        [job.jobId, errorMessage, attempt],
+      );
+      if (rows.length === 0) {
+        throw new Error(`Job ${job.jobId} could not be marked failed`, { cause: error });
+      }
+    }
+    if (canSettle()) {
+      channel.ack(message);
+    }
+    return;
   }
 
   if (canSettle()) {
