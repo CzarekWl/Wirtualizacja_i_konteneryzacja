@@ -38,7 +38,7 @@ docker compose up -d
 ```
 
 The pnpm start scripts do not load `.env`. Load it into the shell before
-running the API so it uses the same credentials as PostgreSQL:
+running the API or worker so they use the same credentials as PostgreSQL:
 
 ```sh
 set -a
@@ -63,6 +63,34 @@ pnpm dev:worker
 ```
 
 Each command starts its own shared watcher.
+
+## Worker delivery behavior
+
+The worker requires `DATABASE_URL` and either `RABBITMQ_URL` or the local
+`RABBITMQ_USER` and `RABBITMQ_PASSWORD` credentials. It verifies PostgreSQL
+connectivity, declares the shared queues, and consumes `jobs` one message at a time.
+
+- Malformed JSON or messages that fail the `JobMessage` schema are rejected with
+  `nack` and `requeue: false`. With the current `jobs` queue declaration,
+  RabbitMQ discards these messages because the queue has no dead-letter
+  exchange. They do not appear in `jobs.dead` and are not redelivered.
+- A valid job without a registered handler causes the worker to cancel its
+  subscription, requeue the job after RabbitMQ confirms cancellation, and
+  close its connections. It exits with status 1 and reports the missing handler.
+  The job's database status is unchanged. Before restarting the worker,
+  register the appropriate handler to avoid repeatedly requeuing the job.
+- A successful handler is acknowledged. On failure, the worker publishes the
+  next attempt to `jobs.retry`, which returns it to `jobs` after 10 seconds.
+  At attempt 3 or later, failed jobs go to `jobs.dead`. The worker acknowledges
+  the original delivery only after RabbitMQ confirms the replacement. If
+  publication fails, connection closure allows RabbitMQ to requeue the original.
+- On SIGINT or SIGTERM, the worker cancels consumption and waits for the active
+  delivery to settle before closing its connections. Set
+  `WORKER_SHUTDOWN_TIMEOUT_MS` to change the default 30-second limit for
+  draining the consumer and for closing connections (applied to each phase).
+  If either phase times out, the worker process exits with status 1 after
+  attempting to close its connections.
+  RabbitMQ can redeliver any delivery still unsettled when the connection closes.
 
 ## API examples
 
