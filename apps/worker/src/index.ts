@@ -6,7 +6,7 @@ export { SHARED_PACKAGE_NAME } from "@jobs/shared";
 
 export const SERVICE_NAME = "@jobs/worker";
 
-async function main(): Promise<void> {
+export async function main(): Promise<void> {
   const { DATABASE_URL, RABBITMQ_URL, RABBITMQ_USER, RABBITMQ_PASSWORD } = process.env;
   const rabbitMqUrl =
     RABBITMQ_URL ??

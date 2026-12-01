@@ -4,7 +4,7 @@ import { QUEUES, type JobMessage } from "@jobs/shared";
 import { connect, type ConfirmChannel, type ConsumeMessage } from "amqplib";
 import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runWorker } from "./worker.js";
+import { processSumJob, runWorker } from "./worker.js";
 
 vi.mock("amqplib", () => ({ connect: vi.fn() }));
 vi.mock("pg", () => ({ Pool: vi.fn() }));
@@ -15,6 +15,14 @@ const sumJob: JobMessage = {
   attempt: 1,
   type: "sum",
   payload: { numbers: [1, 2] },
+};
+
+const csvStatsJob: JobMessage = {
+  version: 1,
+  jobId: "8f798bb8-e68c-4c80-b6a4-fba706ecb4c8",
+  attempt: 1,
+  type: "csv_stats",
+  payload: { csv: "a,b\n1,2" },
 };
 
 function delivery(content = JSON.stringify(sumJob)): ConsumeMessage {
@@ -88,6 +96,157 @@ afterEach(() => {
 });
 
 describe("worker", () => {
+  it.each([
+    { numbers: [10, 20, 30], sum: 60 },
+    { numbers: [-4, 2.5, 1.5], sum: 0 },
+  ])("processes sum jobs with $numbers", ({ numbers, sum }) => {
+    expect(processSumJob({ ...sumJob, payload: { numbers } })).toEqual({ sum });
+  });
+
+  it("throws when a sum job overflows", () => {
+    expect(() => processSumJob({ ...sumJob, payload: { numbers: [1e308, 1e308] } })).toThrow(
+      "Sum job result is not finite",
+    );
+  });
+
+  it("rejects missing database or RabbitMQ configuration", async () => {
+    await expect(
+      runWorker({
+        databaseUrl: undefined,
+        rabbitMqUrl: "amqp://localhost",
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow("DATABASE_URL and RabbitMQ credentials are required");
+
+    await expect(
+      runWorker({
+        databaseUrl: "postgresql://localhost/jobs",
+        rabbitMqUrl: undefined,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow("DATABASE_URL and RabbitMQ credentials are required");
+  });
+
+  it.each([0, -1, 2 ** 31, 1.5, Number.NaN])(
+    "rejects invalid shutdown timeout %s",
+    async (shutdownTimeoutMs) => {
+      await expect(
+        runWorker({
+          databaseUrl: "postgresql://localhost/jobs",
+          rabbitMqUrl: "amqp://localhost",
+          signal: new AbortController().signal,
+          shutdownTimeoutMs,
+        }),
+      ).rejects.toMatchObject({
+        message: "WORKER_SHUTDOWN_TIMEOUT_MS must be an integer between 1 and 2147483647",
+        forceExit: false,
+      });
+    },
+  );
+
+  it("returns immediately when aborted before startup", async () => {
+    const { pool } = fixture();
+    const shutdown = new AbortController();
+    shutdown.abort();
+
+    await runWorker({
+      databaseUrl: "postgresql://localhost/jobs",
+      rabbitMqUrl: "amqp://localhost",
+      signal: shutdown.signal,
+    });
+
+    expect(pool.query).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it("stops after the startup probe if abort occurs during it", async () => {
+    const { start, pool, shutdown } = fixture();
+    const probe = Promise.withResolvers<object>();
+    pool.query.mockReturnValue(probe.promise);
+
+    const running = start();
+    await vi.waitFor(() => expect(pool.query).toHaveBeenCalledWith("SELECT 1"));
+    shutdown.abort();
+    probe.resolve({});
+    await running;
+
+    expect(connect).not.toHaveBeenCalled();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("propagates PostgreSQL pool cleanup failures", async () => {
+    const { start, receive, shutdown, pool } = fixture();
+    pool.end.mockRejectedValue(new Error("database close failed"));
+    const running = start();
+    await receive;
+    shutdown.abort();
+
+    await expect(running).rejects.toThrow("database close failed");
+  });
+
+  it("stops if aborted after connecting to RabbitMQ", async () => {
+    const { shutdown, pool, connection } = fixture();
+    vi.mocked(connect).mockImplementation(() => {
+      shutdown.abort();
+      return Promise.resolve(connection as unknown as Awaited<ReturnType<typeof connect>>);
+    });
+
+    await runWorker({
+      databaseUrl: "postgresql://localhost/jobs",
+      rabbitMqUrl: "amqp://localhost",
+      signal: shutdown.signal,
+    });
+
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("stops if aborted after queue prefetch configuration", async () => {
+    const { start, shutdown, channel, pool, connection } = fixture();
+    channel.prefetch.mockImplementation(() => {
+      shutdown.abort();
+      return Promise.resolve({});
+    });
+
+    await start();
+
+    expect(channel.consume).not.toHaveBeenCalled();
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("cleans up when PostgreSQL emits a connection error", async () => {
+    const { start, receive, pool, connection } = fixture();
+    const failed = expect(start()).rejects.toThrow("PostgreSQL connection error");
+    await receive;
+    pool.emit("error", new Error("postgres transport failed"));
+
+    await failed;
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("cleans up when RabbitMQ closes unexpectedly", async () => {
+    const { start, receive, connection, pool } = fixture();
+    const failed = expect(start()).rejects.toThrow("RabbitMQ connection closed");
+    await receive;
+    connection.emit("close");
+
+    await failed;
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("cleans up when the RabbitMQ channel closes unexpectedly", async () => {
+    const { start, receive, channel, connection, pool } = fixture();
+    const failed = expect(start()).rejects.toThrow("RabbitMQ channel closed");
+    await receive;
+    channel.emit("close");
+
+    await failed;
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
   it("initializes PostgreSQL and RabbitMQ before consuming with prefetch 1", async () => {
     const { start, receive, shutdown, connection, channel, pool } = fixture();
     const running = start();
@@ -114,12 +273,26 @@ describe("worker", () => {
     expect(pool.end).toHaveBeenCalledOnce();
   });
 
-  it.each(["{secret", '{"type":"sum","payload":{"numbers":[]}}'])(
-    "rejects malformed or invalid messages without requeueing",
-    async (content) => {
+  it("rejects malformed messages without requeueing", async () => {
+    const { start, receive, shutdown, channel } = fixture();
+    const running = start();
+    const message = delivery("{secret");
+    (await receive)(message);
+
+    expect(channel.nack).toHaveBeenCalledExactlyOnceWith(message, false, false);
+    expect(channel.ack).not.toHaveBeenCalled();
+    expect(channel.cancel).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalledExactlyOnceWith("Rejecting invalid job message");
+    shutdown.abort();
+    await running;
+  });
+
+  it.each([{ numbers: [] }, { numbers: [10, "20"] }])(
+    "rejects sum jobs with invalid numbers %j without requeueing",
+    async ({ numbers }) => {
       const { start, receive, shutdown, channel } = fixture();
       const running = start();
-      const message = delivery(content);
+      const message = delivery(JSON.stringify({ ...sumJob, payload: { numbers } }));
       (await receive)(message);
 
       expect(channel.nack).toHaveBeenCalledExactlyOnceWith(message, false, false);
@@ -131,14 +304,50 @@ describe("worker", () => {
     },
   );
 
+  it("processes sum jobs with the built-in handler", async () => {
+    const { start, receive, shutdown, channel } = fixture();
+    const running = start();
+    const message = delivery(JSON.stringify({ ...sumJob, payload: { numbers: [10, 20, 30] } }));
+    (await receive)(message);
+
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+    shutdown.abort();
+    await running;
+  });
+
+  it("routes sum overflow through failure handling instead of acknowledging success", async () => {
+    const { start, receive, shutdown, channel } = fixture();
+    const running = start();
+    const overflowJob = { ...sumJob, payload: { numbers: [1e308, 1e308] } };
+    const message = delivery(JSON.stringify(overflowJob));
+    (await receive)(message);
+
+    await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
+    expect(channel.sendToQueue).toHaveBeenCalledExactlyOnceWith(
+      QUEUES.RETRY,
+      expect.any(Buffer),
+      { contentType: "application/json", persistent: true, mandatory: true },
+      expect.any(Function),
+    );
+    const [, content] = channel.sendToQueue.mock.calls[0];
+    expect(JSON.parse(content.toString("utf8"))).toEqual({ ...overflowJob, attempt: 2 });
+    expect(channel.ack).not.toHaveBeenCalled();
+    expect(channel.nack).not.toHaveBeenCalled();
+
+    channel.sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+    shutdown.abort();
+    await running;
+  });
+
   it("cancels consumption, requeues a job with no handler, and shuts down with an error", async () => {
     const { start, receive, channel, connection, pool } = fixture();
     const cancelled = Promise.withResolvers<void>();
     channel.cancel.mockReturnValue(cancelled.promise);
     const failed = expect(start()).rejects.toThrow(
-      'No handler registered for job type "sum". Job requeued.',
+      'No handler registered for job type "csv_stats". Job requeued.',
     );
-    const message = delivery();
+    const message = delivery(JSON.stringify(csvStatsJob));
     (await receive)(message);
 
     expect(channel.cancel).toHaveBeenCalledExactlyOnceWith("worker");
@@ -154,8 +363,8 @@ describe("worker", () => {
     expect(channel.consume).toHaveBeenCalledOnce();
     expect(channel.ack).not.toHaveBeenCalled();
     expect(console.info).toHaveBeenCalledExactlyOnceWith("Received job", {
-      jobId: sumJob.jobId,
-      type: "sum",
+      jobId: csvStatsJob.jobId,
+      type: "csv_stats",
       attempt: 1,
     });
   });
@@ -175,6 +384,48 @@ describe("worker", () => {
     expect(channel.nack).not.toHaveBeenCalled();
     shutdown.abort();
     await running;
+  });
+
+  it("dispatches CSV statistics jobs to the csv_stats handler", async () => {
+    const { start, receive, shutdown, channel, pool } = fixture();
+    const csvStats = vi.fn().mockResolvedValue(undefined);
+    const running = start({ csv_stats: csvStats });
+    const message = delivery(JSON.stringify(csvStatsJob));
+
+    (await receive)(message);
+
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+    expect(csvStats).toHaveBeenCalledExactlyOnceWith(csvStatsJob, pool);
+    shutdown.abort();
+    await running;
+  });
+
+  it("does not settle a missing-handler job if channel cancellation races with close", async () => {
+    const { start, receive, channel, connection, pool } = fixture();
+    channel.cancel.mockImplementation(() => {
+      channel.emit("close");
+      return Promise.resolve({});
+    });
+
+    const failed = expect(start()).rejects.toThrow("RabbitMQ channel closed");
+    (await receive)(delivery(JSON.stringify(csvStatsJob)));
+
+    await failed;
+    expect(channel.nack).not.toHaveBeenCalled();
+    expect(channel.ack).not.toHaveBeenCalled();
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("cleans up when the RabbitMQ channel emits an error", async () => {
+    const { start, receive, channel, connection, pool } = fixture();
+    const failed = expect(start()).rejects.toThrow("RabbitMQ channel error");
+    await receive;
+    channel.emit("error", new Error("channel transport failed"));
+
+    await failed;
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
   });
 
   it("closes PostgreSQL when the startup probe fails", async () => {
@@ -209,7 +460,7 @@ describe("worker", () => {
     const { start, receive, channel, connection, pool } = fixture();
     channel.cancel.mockRejectedValue(new Error("cancel failed"));
     const failed = expect(start()).rejects.toThrow("Job message handling failed");
-    (await receive)(delivery());
+    (await receive)(delivery(JSON.stringify(csvStatsJob)));
 
     await failed;
     expect(channel.ack).not.toHaveBeenCalled();
