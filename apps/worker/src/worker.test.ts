@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
-import { QUEUES, type JobMessage } from "@jobs/shared";
+import { JobMessage, QUEUES, type JobMessage as JobMessageType } from "@jobs/shared";
 import { connect, type ConfirmChannel, type ConsumeMessage } from "amqplib";
 import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,7 +9,7 @@ import { processSumJob, runWorker } from "./worker.js";
 vi.mock("amqplib", () => ({ connect: vi.fn() }));
 vi.mock("pg", () => ({ Pool: vi.fn() }));
 
-const sumJob: JobMessage = {
+const sumJob: JobMessageType = {
   version: 1,
   jobId: "df31c8e3-ed68-42cd-9a10-de0fe6b6d121",
   attempt: 1,
@@ -17,7 +17,7 @@ const sumJob: JobMessage = {
   payload: { numbers: [1, 2] },
 };
 
-const csvStatsJob: JobMessage = {
+const csvStatsJob: JobMessageType = {
   version: 1,
   jobId: "8f798bb8-e68c-4c80-b6a4-fba706ecb4c8",
   attempt: 1,
@@ -99,13 +99,17 @@ function fixture(initial: Partial<JobDatabaseState> & { state?: JobDatabaseState
       if (statement.includes("SET lease_expires_at = now()")) {
         return Promise.resolve({
           rows:
-            state.status === "processing" && state.leaseOwner === values?.[1]
+            state.status === "processing" && state.leaseOwner === values?.[1] && state.leaseActive
               ? [{ id: values?.[0] }]
               : [],
         });
       }
       if (statement.includes("SET status = 'completed'")) {
-        if (state.status !== "processing" || state.leaseOwner !== values?.[2]) {
+        if (
+          state.status !== "processing" ||
+          state.leaseOwner !== values?.[2] ||
+          !state.leaseActive
+        ) {
           return Promise.resolve({ rows: [] });
         }
         state.status = "completed";
@@ -544,10 +548,21 @@ describe("worker", () => {
     await running;
   });
 
-  it("retries after a lease-renewal query fails", async () => {
+  it("saves a successful result after a transient lease-renewal query failure", async () => {
     vi.useFakeTimers();
     const { start, receive, shutdown, channel, pool, state } = fixture();
-    rejectQueryFor(pool, "SET lease_expires_at = now()", new Error("lease renewal failed"));
+    const originalQuery = pool.query.getMockImplementation();
+    if (!originalQuery) {
+      throw new Error("Worker test query mock has no implementation");
+    }
+    let renewalFailed = false;
+    pool.query.mockImplementation((statement, values) => {
+      if (statement.includes("SET lease_expires_at = now()") && !renewalFailed) {
+        renewalFailed = true;
+        return Promise.reject(new Error("temporary lease renewal failure"));
+      }
+      return originalQuery(statement, values);
+    });
     const processing = Promise.withResolvers<{ sum: number }>();
     const running = start({ sum: () => processing.promise });
     const message = delivery();
@@ -555,14 +570,15 @@ describe("worker", () => {
     await vi.advanceTimersByTimeAsync(100_000);
     processing.resolve({ sum: 3 });
 
-    await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
-    expect(state).toMatchObject({
-      status: "pending",
-      attempts: 1,
-      error: "lease renewal failed",
-    });
-    channel.sendToQueue.mock.calls[0]?.[3]?.(null, {});
     await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+    expect(renewalFailed).toBe(true);
+    expect(channel.sendToQueue).not.toHaveBeenCalled();
+    expect(state).toMatchObject({
+      status: "completed",
+      attempts: 1,
+      result: '{"sum":3}',
+      error: null,
+    });
     shutdown.abort();
     await running;
   });
@@ -666,6 +682,122 @@ describe("worker", () => {
     await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
     expect(sum).toHaveBeenCalledOnce();
     expect(state).toMatchObject({ status: "completed", attempts: 2, result: '{"sum":3}' });
+    shutdown.abort();
+    await running;
+  });
+
+  it("retries the atomic claim when a lease expires after the initial claim fails", async () => {
+    const { start, receive, shutdown, channel, pool, state } = fixture({
+      status: "processing",
+      attempts: 1,
+      leaseOwner: "previous-worker",
+      leaseActive: true,
+    });
+    const originalQuery = pool.query.getMockImplementation();
+    if (!originalQuery) {
+      throw new Error("Worker test query mock has no implementation");
+    }
+    let claims = 0;
+    pool.query.mockImplementation((statement, values) => {
+      if (statement.includes("SET status = 'processing'") && ++claims === 1) {
+        return Promise.resolve({ rows: [] });
+      }
+      if (statement.startsWith("SELECT id, type, payload, status") && claims === 1) {
+        state.leaseActive = false;
+      }
+      return originalQuery(statement, values);
+    });
+    const sum = vi.fn().mockResolvedValue({ sum: 3 });
+    const running = start({ sum });
+    const message = delivery(JSON.stringify({ ...sumJob, attempt: 2 }));
+    (await receive)(message);
+
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+    expect(claims).toBe(2);
+    expect(
+      pool.query.mock.calls.filter(([statement]) =>
+        statement.includes("SET status = 'processing'"),
+      ),
+    ).toHaveLength(2);
+    expect(sum).toHaveBeenCalledOnce();
+    expect(state).toMatchObject({ status: "completed", attempts: 2, result: '{"sum":3}' });
+    shutdown.abort();
+    await running;
+  });
+
+  it("defers a pending job when its claim returns no lease", async () => {
+    const { start, receive, shutdown, channel, pool, state } = fixture();
+    const originalQuery = pool.query.getMockImplementation();
+    if (!originalQuery) {
+      throw new Error("Worker test query mock has no implementation");
+    }
+    pool.query.mockImplementation((statement, values) =>
+      statement.includes("SET status = 'processing'")
+        ? Promise.resolve({ rows: [] })
+        : originalQuery(statement, values),
+    );
+    const sum = vi.fn().mockResolvedValue({ sum: 3 });
+    const running = start({ sum });
+    const message = delivery();
+    (await receive)(message);
+
+    await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
+    expect(channel.sendToQueue.mock.calls[0]?.[0]).toBe(QUEUES.RETRY);
+    expect(JSON.parse(channel.sendToQueue.mock.calls[0]?.[1].toString("utf8"))).toEqual(sumJob);
+    expect(sum).not.toHaveBeenCalled();
+    expect(state).toMatchObject({ status: "pending", attempts: 0 });
+    expect(channel.ack).not.toHaveBeenCalled();
+
+    channel.sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+    shutdown.abort();
+    await running;
+  });
+
+  it("defers when another worker acquires the expired lease before the second claim", async () => {
+    const { start, receive, shutdown, channel, pool, state } = fixture({
+      status: "processing",
+      attempts: 1,
+      leaseOwner: "previous-worker",
+      leaseActive: true,
+    });
+    const originalQuery = pool.query.getMockImplementation();
+    if (!originalQuery) {
+      throw new Error("Worker test query mock has no implementation");
+    }
+    let claims = 0;
+    pool.query.mockImplementation((statement, values) => {
+      if (statement.includes("SET status = 'processing'") && ++claims === 1) {
+        return Promise.resolve({ rows: [] });
+      }
+      if (statement.startsWith("SELECT id, type, payload, status") && claims === 1) {
+        state.leaseActive = false;
+        return originalQuery(statement, values);
+      }
+      if (statement.includes("SET status = 'processing'") && claims === 2) {
+        state.leaseOwner = "new-worker";
+        state.leaseActive = true;
+        return Promise.resolve({ rows: [] });
+      }
+      return originalQuery(statement, values);
+    });
+    const sum = vi.fn().mockResolvedValue({ sum: 3 });
+    const running = start({ sum });
+    const message = delivery(JSON.stringify({ ...sumJob, attempt: 2 }));
+    (await receive)(message);
+
+    await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
+    expect(channel.sendToQueue.mock.calls[0]?.[0]).toBe(QUEUES.RETRY);
+    expect(sum).not.toHaveBeenCalled();
+    expect(state).toMatchObject({
+      status: "processing",
+      attempts: 1,
+      leaseOwner: "new-worker",
+      leaseActive: true,
+    });
+    expect(channel.ack).not.toHaveBeenCalled();
+    channel.sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
     shutdown.abort();
     await running;
   });
@@ -926,7 +1058,7 @@ describe("worker", () => {
       rows: {
         id: string;
         type: "sum";
-        payload: JobMessage["payload"];
+        payload: JobMessageType["payload"];
         status: string;
         attempts: number;
         error: string | null;
@@ -1125,6 +1257,49 @@ describe("worker", () => {
     expect(state).toMatchObject({ status: "dead_letter_pending", attempts: 3 });
     expect(channel.ack).not.toHaveBeenCalled();
     expect(connection.close).toHaveBeenCalledOnce();
+  });
+
+  it("preserves the dead-letter event identifier after a confirmed publish and database failure", async () => {
+    const first = fixture({ attempts: 2 });
+    rejectQueryFor(first.pool, "SET status = 'failed'", new Error("database unavailable"));
+    const firstFailure = expect(
+      first.start({ sum: vi.fn().mockRejectedValue(new Error("handler failed")) }),
+    ).rejects.toMatchObject({
+      message: "Job message handling failed",
+      cause: {
+        message: "database unavailable",
+      },
+    });
+    const firstMessage = delivery(JSON.stringify({ ...sumJob, attempt: 3 }));
+    (await first.receive)(firstMessage);
+    await vi.waitFor(() => expect(first.channel.sendToQueue).toHaveBeenCalledOnce());
+    const firstEvent = JobMessage.parse(
+      JSON.parse(first.channel.sendToQueue.mock.calls[0]?.[1].toString("utf8")) as unknown,
+    );
+    first.channel.sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await firstFailure;
+    expect(firstEvent).toMatchObject({ jobId: sumJob.jobId, attempt: 3 });
+    expect(first.channel.ack).not.toHaveBeenCalled();
+
+    first.state.leaseActive = false;
+    const restarted = fixture({ state: first.state });
+    const secondRunning = restarted.start({ sum: vi.fn() });
+    const redelivery = delivery(JSON.stringify({ ...sumJob, attempt: 3 }));
+    (await restarted.receive)(redelivery);
+    await vi.waitFor(() => expect(restarted.channel.sendToQueue).toHaveBeenCalledOnce());
+    const secondEvent = JobMessage.parse(
+      JSON.parse(restarted.channel.sendToQueue.mock.calls[0]?.[1].toString("utf8")) as unknown,
+    );
+    expect(secondEvent).toEqual(firstEvent);
+    expect(secondEvent.jobId).toBe(sumJob.jobId);
+    restarted.channel.sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await vi.waitFor(() =>
+      expect(restarted.channel.ack).toHaveBeenCalledExactlyOnceWith(redelivery),
+    );
+    expect(first.state).toMatchObject({ status: "failed", attempts: 3 });
+    first.shutdown.abort();
+    restarted.shutdown.abort();
+    await secondRunning;
   });
 
   it("routes sum overflow through failure handling instead of acknowledging success", async () => {

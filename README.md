@@ -101,6 +101,13 @@ connectivity, declares the shared queues, and consumes `jobs` one message at a t
   original is acknowledged only after the replacement or delayed retry has
   been confirmed. If publication fails, connection closure allows RabbitMQ to
   requeue the original.
+- Dead-letter publications retain the job's stable `jobId`, including when a
+  confirmed publication is retried after the worker cannot persist the final
+  `failed` status. No `jobs.dead` consumer is provided here. Any consumer must
+  persistently deduplicate by `jobId` and commit that deduplication record
+  atomically with its business operation, acknowledging duplicates without
+  repeating that operation. This provides idempotent consumer effects, not
+  exactly-once RabbitMQ delivery.
 - On SIGINT or SIGTERM, the worker cancels consumption and waits for the active
   delivery to settle before closing its connections. Set
   `WORKER_SHUTDOWN_TIMEOUT_MS` to change the default 30-second limit for

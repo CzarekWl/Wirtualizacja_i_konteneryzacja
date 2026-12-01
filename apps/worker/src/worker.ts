@@ -155,7 +155,7 @@ function startLeaseRenewal(
   const timer = setInterval(() => {
     renewal = renewal
       .then(async () => {
-        if (!lost && error === undefined && !(await renewJobLease(pool, jobId, owner))) {
+        if (!lost && !(await renewJobLease(pool, jobId, owner))) {
           lost = true;
         }
       })
@@ -313,7 +313,7 @@ async function consumeJob(
     return;
   }
 
-  const lease = await claimJob(pool, job.jobId);
+  let lease = await claimJob(pool, job.jobId);
   if (!lease) {
     let stored = await readStoredJob(pool, job.jobId);
     if (
@@ -324,14 +324,39 @@ async function consumeJob(
       await moveExhaustedJobToDeadLetterPending(pool, job.jobId);
       stored = await readStoredJob(pool, job.jobId);
     }
-    if (stored?.status === "dead_letter_pending") {
-      await publishDeadLetter(channel, message, pool, job.jobId, canSettle);
-    } else if (stored?.status === "processing" && stored.lease_active) {
-      await deferMessage(channel, message, messageFromStoredJob(stored), canSettle);
-    } else if (canSettle()) {
-      channel.ack(message);
+    if (
+      stored?.status === "processing" &&
+      !stored.lease_active &&
+      stored.attempts < MAX_JOB_ATTEMPTS
+    ) {
+      lease = await claimJob(pool, job.jobId);
+      if (!lease) {
+        stored = await readStoredJob(pool, job.jobId);
+      }
     }
-    return;
+    if (!lease) {
+      if (
+        stored &&
+        stored.attempts >= MAX_JOB_ATTEMPTS &&
+        (stored.status === "pending" || (stored.status === "processing" && !stored.lease_active))
+      ) {
+        await moveExhaustedJobToDeadLetterPending(pool, job.jobId);
+        stored = await readStoredJob(pool, job.jobId);
+      }
+      if (stored?.status === "dead_letter_pending") {
+        await publishDeadLetter(channel, message, pool, job.jobId, canSettle);
+      } else if (
+        stored?.status === "processing" &&
+        (stored.lease_active || stored.attempts < MAX_JOB_ATTEMPTS)
+      ) {
+        await deferMessage(channel, message, messageFromStoredJob(stored), canSettle);
+      } else if (stored?.status === "pending" && stored.attempts < MAX_JOB_ATTEMPTS) {
+        await deferMessage(channel, message, messageFromStoredJob(stored), canSettle);
+      } else if (canSettle()) {
+        channel.ack(message);
+      }
+      return;
+    }
   }
 
   const { attempts: attempt, owner } = lease;
@@ -350,9 +375,8 @@ async function consumeJob(
     await deferMessage(channel, message, job, canSettle);
     return;
   }
-  if (renewal.error !== undefined && !processingFailed) {
-    processingError = renewal.error;
-    processingFailed = true;
+  if (renewal.error !== undefined) {
+    console.warn("Lease renewal query failed", { jobId: job.jobId, error: renewal.error });
   }
 
   if (!processingFailed) {
