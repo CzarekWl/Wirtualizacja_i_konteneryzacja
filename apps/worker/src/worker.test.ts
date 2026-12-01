@@ -88,6 +88,144 @@ afterEach(() => {
 });
 
 describe("worker", () => {
+  it("rejects missing database or RabbitMQ configuration", async () => {
+    await expect(
+      runWorker({
+        databaseUrl: undefined,
+        rabbitMqUrl: "amqp://localhost",
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow("DATABASE_URL and RabbitMQ credentials are required");
+
+    await expect(
+      runWorker({
+        databaseUrl: "postgresql://localhost/jobs",
+        rabbitMqUrl: undefined,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toThrow("DATABASE_URL and RabbitMQ credentials are required");
+  });
+
+  it.each([0, -1, 2 ** 31, 1.5, Number.NaN])(
+    "rejects invalid shutdown timeout %s",
+    async (shutdownTimeoutMs) => {
+      await expect(
+        runWorker({
+          databaseUrl: "postgresql://localhost/jobs",
+          rabbitMqUrl: "amqp://localhost",
+          signal: new AbortController().signal,
+          shutdownTimeoutMs,
+        }),
+      ).rejects.toMatchObject({
+        message: "WORKER_SHUTDOWN_TIMEOUT_MS must be an integer between 1 and 2147483647",
+        forceExit: false,
+      });
+    },
+  );
+
+  it("returns immediately when aborted before startup", async () => {
+    const { pool } = fixture();
+    const shutdown = new AbortController();
+    shutdown.abort();
+
+    await runWorker({
+      databaseUrl: "postgresql://localhost/jobs",
+      rabbitMqUrl: "amqp://localhost",
+      signal: shutdown.signal,
+    });
+
+    expect(pool.query).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it("stops after the startup probe if abort occurs during it", async () => {
+    const { start, pool, shutdown } = fixture();
+    const probe = Promise.withResolvers<object>();
+    pool.query.mockReturnValue(probe.promise);
+
+    const running = start();
+    await vi.waitFor(() => expect(pool.query).toHaveBeenCalledWith("SELECT 1"));
+    shutdown.abort();
+    probe.resolve({});
+    await running;
+
+    expect(connect).not.toHaveBeenCalled();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("closes PostgreSQL if a cleanup operation rejects", async () => {
+    const { start, receive, shutdown, pool } = fixture();
+    pool.end.mockRejectedValue(new Error("database close failed"));
+    const running = start();
+    await receive;
+    shutdown.abort();
+
+    await expect(running).rejects.toThrow("database close failed");
+  });
+
+  it("stops if aborted after connecting to RabbitMQ", async () => {
+    const { start, shutdown, pool, connection } = fixture();
+    vi.mocked(connect).mockImplementation(async () => {
+      shutdown.abort();
+      return connection as unknown as Awaited<ReturnType<typeof connect>>;
+    });
+
+    await runWorker({
+      databaseUrl: "postgresql://localhost/jobs",
+      rabbitMqUrl: "amqp://localhost",
+      signal: shutdown.signal,
+    });
+
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("stops if aborted after queue prefetch configuration", async () => {
+    const { start, shutdown, channel, pool, connection } = fixture();
+    channel.prefetch.mockImplementation(async () => {
+      shutdown.abort();
+      return {};
+    });
+
+    await start();
+
+    expect(channel.consume).not.toHaveBeenCalled();
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("cleans up when PostgreSQL emits a connection error", async () => {
+    const { start, receive, pool, connection } = fixture();
+    const failed = expect(start()).rejects.toThrow("PostgreSQL connection error");
+    await receive;
+    pool.emit("error", new Error("postgres transport failed"));
+
+    await failed;
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("cleans up when RabbitMQ closes unexpectedly", async () => {
+    const { start, receive, connection, pool } = fixture();
+    const failed = expect(start()).rejects.toThrow("RabbitMQ connection closed");
+    await receive;
+    connection.emit("close");
+
+    await failed;
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("cleans up when the RabbitMQ channel closes unexpectedly", async () => {
+    const { start, receive, channel, connection, pool } = fixture();
+    const failed = expect(start()).rejects.toThrow("RabbitMQ channel closed");
+    await receive;
+    channel.emit("close");
+
+    await failed;
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
   it("initializes PostgreSQL and RabbitMQ before consuming with prefetch 1", async () => {
     const { start, receive, shutdown, connection, channel, pool } = fixture();
     const running = start();
@@ -175,6 +313,54 @@ describe("worker", () => {
     expect(channel.nack).not.toHaveBeenCalled();
     shutdown.abort();
     await running;
+  });
+
+  it("dispatches CSV statistics jobs to the csv_stats handler", async () => {
+    const { start, receive, shutdown, channel, pool } = fixture();
+    const csvStats = vi.fn().mockResolvedValue(undefined);
+    const running = start({ csv_stats: csvStats });
+    const csvJob: JobMessage = {
+      version: 1,
+      jobId: "8f798bb8-e68c-4c80-b6a4-fba706ecb4c8",
+      attempt: 1,
+      type: "csv_stats",
+      payload: { csv: "a,b\n1,2" },
+    };
+    const message = delivery(JSON.stringify(csvJob));
+    (await receive)(message);
+
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+    expect(csvStats).toHaveBeenCalledExactlyOnceWith(csvJob, pool);
+    shutdown.abort();
+    await running;
+  });
+
+  it("does not settle a missing-handler job if channel cancellation races with close", async () => {
+    const { start, receive, channel, connection, pool } = fixture();
+    channel.cancel.mockImplementation(async () => {
+      channel.emit("close");
+      return {};
+    });
+
+    const failed = expect(start()).rejects.toThrow("RabbitMQ channel closed");
+    (await receive)(delivery());
+
+    await failed;
+    expect(channel.nack).not.toHaveBeenCalled();
+    expect(channel.ack).not.toHaveBeenCalled();
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("cleans up when the RabbitMQ channel emits an error", async () => {
+    const { start, receive, channel, connection, pool } = fixture();
+    const failed = expect(start()).rejects.toThrow("RabbitMQ channel error");
+    await receive;
+    channel.emit("error", new Error("channel transport failed"));
+
+    await failed;
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
   });
 
   it("closes PostgreSQL when the startup probe fails", async () => {
