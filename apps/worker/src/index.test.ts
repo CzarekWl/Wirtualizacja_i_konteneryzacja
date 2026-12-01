@@ -2,8 +2,15 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+type WorkerOptions = {
+  databaseUrl?: string;
+  rabbitMqUrl?: string;
+  signal: AbortSignal;
+  shutdownTimeoutMs?: number;
+};
+
 const workerMocks = vi.hoisted(() => ({
-  runWorker: vi.fn(),
+  runWorker: vi.fn<(options: WorkerOptions) => Promise<void>>(),
   MissingJobHandlerError: class MissingJobHandlerError extends Error {},
   WorkerShutdownError: class WorkerShutdownError extends Error {
     forceExit = false;
@@ -80,9 +87,9 @@ describe("worker entry point", () => {
       expect.objectContaining({
         databaseUrl: "postgresql://localhost/jobs",
         rabbitMqUrl: "amqp://broker",
-        signal: expect.any(AbortSignal),
       }),
     );
+    expect(workerMocks.runWorker.mock.calls[0]?.[0].signal).toBeInstanceOf(AbortSignal);
   });
 
   it("aborts the worker when SIGINT is received", async () => {
@@ -97,11 +104,10 @@ describe("worker entry point", () => {
     }) as typeof process.once);
 
     let workerSignal: AbortSignal | undefined;
-    workerMocks.runWorker.mockImplementation(
-      async ({ signal }: { signal: AbortSignal }) => {
-        workerSignal = signal;
-      },
-    );
+    workerMocks.runWorker.mockImplementation(({ signal }) => {
+      workerSignal = signal;
+      return Promise.resolve();
+    });
 
     await main();
     expect(onSigint).toBeDefined();
@@ -135,9 +141,9 @@ describe("worker entry point", () => {
         databaseUrl: "postgresql://localhost/jobs",
         rabbitMqUrl: "amqp://broker",
         shutdownTimeoutMs: 250,
-        signal: expect.any(AbortSignal),
       }),
     );
+    expect(workerMocks.runWorker.mock.calls[0]?.[0].signal).toBeInstanceOf(AbortSignal);
     expect(process.exitCode).not.toBe(1);
   });
 
@@ -190,7 +196,7 @@ describe("worker entry point", () => {
 
     expect(console.error).toHaveBeenCalledExactlyOnceWith("shutdown timed out");
     expect(process.exitCode).toBe(1);
-    expect(process.exit).toHaveBeenCalledExactlyOnceWith(1);
+    expect(vi.spyOn(process, "exit")).toHaveBeenCalledExactlyOnceWith(1);
   });
 
   it("logs a generic error for unexpected worker failures", async () => {

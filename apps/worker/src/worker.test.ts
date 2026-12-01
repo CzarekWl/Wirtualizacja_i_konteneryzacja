@@ -179,10 +179,10 @@ describe("worker", () => {
   });
 
   it("stops if aborted after connecting to RabbitMQ", async () => {
-    const { start, shutdown, pool, connection } = fixture();
-    vi.mocked(connect).mockImplementation(async () => {
+    const { shutdown, pool, connection } = fixture();
+    vi.mocked(connect).mockImplementation(() => {
       shutdown.abort();
-      return connection as unknown as Awaited<ReturnType<typeof connect>>;
+      return Promise.resolve(connection as unknown as Awaited<ReturnType<typeof connect>>);
     });
 
     await runWorker({
@@ -197,9 +197,9 @@ describe("worker", () => {
 
   it("stops if aborted after queue prefetch configuration", async () => {
     const { start, shutdown, channel, pool, connection } = fixture();
-    channel.prefetch.mockImplementation(async () => {
+    channel.prefetch.mockImplementation(() => {
       shutdown.abort();
-      return {};
+      return Promise.resolve({});
     });
 
     await start();
@@ -358,9 +358,9 @@ describe("worker", () => {
 
   it("does not settle a missing-handler job if channel cancellation races with close", async () => {
     const { start, receive, channel, connection, pool } = fixture();
-    channel.cancel.mockImplementation(async () => {
+    channel.cancel.mockImplementation(() => {
       channel.emit("close");
-      return {};
+      return Promise.resolve({});
     });
 
     const failed = expect(start()).rejects.toThrow("RabbitMQ channel closed");
