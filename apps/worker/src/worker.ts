@@ -44,7 +44,11 @@ function parseJob(message: ConsumeMessage) {
 }
 
 export function processSumJob(job: Extract<JobMessage, { type: "sum" }>): { sum: number } {
-  return { sum: job.payload.numbers.reduce((sum, number) => sum + number, 0) };
+  const sum = job.payload.numbers.reduce((total, number) => total + number, 0);
+  if (!Number.isFinite(sum)) {
+    throw new Error("Sum job result is not finite");
+  }
+  return { sum };
 }
 
 async function withShutdownTimeout(

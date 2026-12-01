@@ -103,6 +103,12 @@ describe("worker", () => {
     expect(processSumJob({ ...sumJob, payload: { numbers } })).toEqual({ sum });
   });
 
+  it("throws when a sum job overflows", () => {
+    expect(() => processSumJob({ ...sumJob, payload: { numbers: [1e308, 1e308] } })).toThrow(
+      "Sum job result is not finite",
+    );
+  });
+
   it("rejects missing database or RabbitMQ configuration", async () => {
     await expect(
       runWorker({
@@ -168,7 +174,7 @@ describe("worker", () => {
     expect(pool.end).toHaveBeenCalledOnce();
   });
 
-  it("closes PostgreSQL if a cleanup operation rejects", async () => {
+  it("propagates PostgreSQL pool cleanup failures", async () => {
     const { start, receive, shutdown, pool } = fixture();
     pool.end.mockRejectedValue(new Error("database close failed"));
     const running = start();
@@ -267,14 +273,10 @@ describe("worker", () => {
     expect(pool.end).toHaveBeenCalledOnce();
   });
 
-  it.each([
-    "{secret",
-    '{"type":"sum","payload":{"numbers":[]}}',
-    '{"type":"sum","payload":{"numbers":[10,"20"]}}',
-  ])("rejects malformed or invalid messages without requeueing", async (content) => {
+  it("rejects malformed messages without requeueing", async () => {
     const { start, receive, shutdown, channel } = fixture();
     const running = start();
-    const message = delivery(content);
+    const message = delivery("{secret");
     (await receive)(message);
 
     expect(channel.nack).toHaveBeenCalledExactlyOnceWith(message, false, false);
@@ -285,12 +287,54 @@ describe("worker", () => {
     await running;
   });
 
+  it.each([{ numbers: [] }, { numbers: [10, "20"] }])(
+    "rejects sum jobs with invalid numbers %j without requeueing",
+    async ({ numbers }) => {
+      const { start, receive, shutdown, channel } = fixture();
+      const running = start();
+      const message = delivery(JSON.stringify({ ...sumJob, payload: { numbers } }));
+      (await receive)(message);
+
+      expect(channel.nack).toHaveBeenCalledExactlyOnceWith(message, false, false);
+      expect(channel.ack).not.toHaveBeenCalled();
+      expect(channel.cancel).not.toHaveBeenCalled();
+      expect(console.warn).toHaveBeenCalledExactlyOnceWith("Rejecting invalid job message");
+      shutdown.abort();
+      await running;
+    },
+  );
+
   it("processes sum jobs with the built-in handler", async () => {
     const { start, receive, shutdown, channel } = fixture();
     const running = start();
     const message = delivery(JSON.stringify({ ...sumJob, payload: { numbers: [10, 20, 30] } }));
     (await receive)(message);
 
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+    shutdown.abort();
+    await running;
+  });
+
+  it("routes sum overflow through failure handling instead of acknowledging success", async () => {
+    const { start, receive, shutdown, channel } = fixture();
+    const running = start();
+    const overflowJob = { ...sumJob, payload: { numbers: [1e308, 1e308] } };
+    const message = delivery(JSON.stringify(overflowJob));
+    (await receive)(message);
+
+    await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
+    expect(channel.sendToQueue).toHaveBeenCalledExactlyOnceWith(
+      QUEUES.RETRY,
+      expect.any(Buffer),
+      { contentType: "application/json", persistent: true, mandatory: true },
+      expect.any(Function),
+    );
+    const [, content] = channel.sendToQueue.mock.calls[0];
+    expect(JSON.parse(content.toString("utf8"))).toEqual({ ...overflowJob, attempt: 2 });
+    expect(channel.ack).not.toHaveBeenCalled();
+    expect(channel.nack).not.toHaveBeenCalled();
+
+    channel.sendToQueue.mock.calls[0]?.[3]?.(null, {});
     await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
     shutdown.abort();
     await running;
