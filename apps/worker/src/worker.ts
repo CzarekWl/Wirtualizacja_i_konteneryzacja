@@ -9,7 +9,7 @@ type JobHandlers = {
   [Type in JobMessage["type"]]?: (
     job: Extract<JobMessage, { type: Type }>,
     pool: Pool,
-  ) => Promise<void>;
+  ) => Promise<void | { sum: number }>;
 };
 
 interface WorkerOptions {
@@ -41,6 +41,10 @@ function parseJob(message: ConsumeMessage) {
   } catch {
     return undefined;
   }
+}
+
+export function processSumJob(job: Extract<JobMessage, { type: "sum" }>): { sum: number } {
+  return { sum: job.payload.numbers.reduce((sum, number) => sum + number, 0) };
 }
 
 async function withShutdownTimeout(
@@ -86,9 +90,11 @@ async function consumeJob(
   const job = parsed.data;
   console.info("Received job", { jobId: job.jobId, type: job.type, attempt: job.attempt });
 
-  const { sum, csv_stats: csvStats } = handlers;
+  const { csv_stats: csvStats } = handlers;
   const processJob =
-    job.type === "sum" ? sum && (() => sum(job, pool)) : csvStats && (() => csvStats(job, pool));
+    job.type === "sum"
+      ? () => (handlers.sum ? handlers.sum(job, pool) : processSumJob(job))
+      : csvStats && (() => csvStats(job, pool));
   if (!processJob) {
     // The unacknowledged delivery occupies the only prefetch slot until cancellation.
     await cancelConsumer(message.fields.consumerTag);

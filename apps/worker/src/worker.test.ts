@@ -4,7 +4,7 @@ import { QUEUES, type JobMessage } from "@jobs/shared";
 import { connect, type ConfirmChannel, type ConsumeMessage } from "amqplib";
 import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { runWorker } from "./worker.js";
+import { processSumJob, runWorker } from "./worker.js";
 
 vi.mock("amqplib", () => ({ connect: vi.fn() }));
 vi.mock("pg", () => ({ Pool: vi.fn() }));
@@ -15,6 +15,14 @@ const sumJob: JobMessage = {
   attempt: 1,
   type: "sum",
   payload: { numbers: [1, 2] },
+};
+
+const csvStatsJob: JobMessage = {
+  version: 1,
+  jobId: "8f798bb8-e68c-4c80-b6a4-fba706ecb4c8",
+  attempt: 1,
+  type: "csv_stats",
+  payload: { csv: "a,b\n1,2" },
 };
 
 function delivery(content = JSON.stringify(sumJob)): ConsumeMessage {
@@ -88,6 +96,13 @@ afterEach(() => {
 });
 
 describe("worker", () => {
+  it.each([
+    { numbers: [10, 20, 30], sum: 60 },
+    { numbers: [-4, 2.5, 1.5], sum: 0 },
+  ])("processes sum jobs with $numbers", ({ numbers, sum }) => {
+    expect(processSumJob({ ...sumJob, payload: { numbers } })).toEqual({ sum });
+  });
+
   it("rejects missing database or RabbitMQ configuration", async () => {
     await expect(
       runWorker({
@@ -252,31 +267,43 @@ describe("worker", () => {
     expect(pool.end).toHaveBeenCalledOnce();
   });
 
-  it.each(["{secret", '{"type":"sum","payload":{"numbers":[]}}'])(
-    "rejects malformed or invalid messages without requeueing",
-    async (content) => {
-      const { start, receive, shutdown, channel } = fixture();
-      const running = start();
-      const message = delivery(content);
-      (await receive)(message);
+  it.each([
+    "{secret",
+    '{"type":"sum","payload":{"numbers":[]}}',
+    '{"type":"sum","payload":{"numbers":[10,"20"]}}',
+  ])("rejects malformed or invalid messages without requeueing", async (content) => {
+    const { start, receive, shutdown, channel } = fixture();
+    const running = start();
+    const message = delivery(content);
+    (await receive)(message);
 
-      expect(channel.nack).toHaveBeenCalledExactlyOnceWith(message, false, false);
-      expect(channel.ack).not.toHaveBeenCalled();
-      expect(channel.cancel).not.toHaveBeenCalled();
-      expect(console.warn).toHaveBeenCalledExactlyOnceWith("Rejecting invalid job message");
-      shutdown.abort();
-      await running;
-    },
-  );
+    expect(channel.nack).toHaveBeenCalledExactlyOnceWith(message, false, false);
+    expect(channel.ack).not.toHaveBeenCalled();
+    expect(channel.cancel).not.toHaveBeenCalled();
+    expect(console.warn).toHaveBeenCalledExactlyOnceWith("Rejecting invalid job message");
+    shutdown.abort();
+    await running;
+  });
+
+  it("processes sum jobs with the built-in handler", async () => {
+    const { start, receive, shutdown, channel } = fixture();
+    const running = start();
+    const message = delivery(JSON.stringify({ ...sumJob, payload: { numbers: [10, 20, 30] } }));
+    (await receive)(message);
+
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+    shutdown.abort();
+    await running;
+  });
 
   it("cancels consumption, requeues a job with no handler, and shuts down with an error", async () => {
     const { start, receive, channel, connection, pool } = fixture();
     const cancelled = Promise.withResolvers<void>();
     channel.cancel.mockReturnValue(cancelled.promise);
     const failed = expect(start()).rejects.toThrow(
-      'No handler registered for job type "sum". Job requeued.',
+      'No handler registered for job type "csv_stats". Job requeued.',
     );
-    const message = delivery();
+    const message = delivery(JSON.stringify(csvStatsJob));
     (await receive)(message);
 
     expect(channel.cancel).toHaveBeenCalledExactlyOnceWith("worker");
@@ -292,8 +319,8 @@ describe("worker", () => {
     expect(channel.consume).toHaveBeenCalledOnce();
     expect(channel.ack).not.toHaveBeenCalled();
     expect(console.info).toHaveBeenCalledExactlyOnceWith("Received job", {
-      jobId: sumJob.jobId,
-      type: "sum",
+      jobId: csvStatsJob.jobId,
+      type: "csv_stats",
       attempt: 1,
     });
   });
@@ -319,18 +346,12 @@ describe("worker", () => {
     const { start, receive, shutdown, channel, pool } = fixture();
     const csvStats = vi.fn().mockResolvedValue(undefined);
     const running = start({ csv_stats: csvStats });
-    const csvJob: JobMessage = {
-      version: 1,
-      jobId: "8f798bb8-e68c-4c80-b6a4-fba706ecb4c8",
-      attempt: 1,
-      type: "csv_stats",
-      payload: { csv: "a,b\n1,2" },
-    };
-    const message = delivery(JSON.stringify(csvJob));
+    const message = delivery(JSON.stringify(csvStatsJob));
+
     (await receive)(message);
 
     await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
-    expect(csvStats).toHaveBeenCalledExactlyOnceWith(csvJob, pool);
+    expect(csvStats).toHaveBeenCalledExactlyOnceWith(csvStatsJob, pool);
     shutdown.abort();
     await running;
   });
@@ -343,7 +364,7 @@ describe("worker", () => {
     });
 
     const failed = expect(start()).rejects.toThrow("RabbitMQ channel closed");
-    (await receive)(delivery());
+    (await receive)(delivery(JSON.stringify(csvStatsJob)));
 
     await failed;
     expect(channel.nack).not.toHaveBeenCalled();
@@ -395,7 +416,7 @@ describe("worker", () => {
     const { start, receive, channel, connection, pool } = fixture();
     channel.cancel.mockRejectedValue(new Error("cancel failed"));
     const failed = expect(start()).rejects.toThrow("Job message handling failed");
-    (await receive)(delivery());
+    (await receive)(delivery(JSON.stringify(csvStatsJob)));
 
     await failed;
     expect(channel.ack).not.toHaveBeenCalled();
