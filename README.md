@@ -88,7 +88,8 @@ connectivity, declares the shared queues, and consumes `jobs` one message at a t
   delivery to settle before closing its connections. Set
   `WORKER_SHUTDOWN_TIMEOUT_MS` to change the default 30-second limit for
   draining the consumer and for closing connections (applied to each phase).
-  If closing connections times out, the worker process exits with status 1.
+  If either phase times out, the worker process exits with status 1 after
+  attempting to close its connections.
   RabbitMQ can redeliver any delivery still unsettled when the connection closes.
 
 ## API examples

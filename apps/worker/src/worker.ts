@@ -57,7 +57,7 @@ async function withShutdownTimeout(
           reject(
             new WorkerShutdownError(
               `Worker shutdown timed out after ${timeoutMs} ms while ${stage}`,
-              stage === "closing connections",
+              true,
             ),
           );
         }, timeoutMs);
@@ -153,6 +153,7 @@ export async function runWorker({
   let activeJob: Promise<void> | undefined;
   let closing = false;
   let settling = true;
+  let drainTimeout: WorkerShutdownError | undefined;
 
   pool.on("error", onDatabaseError);
   signal.addEventListener("abort", onAbort, { once: true });
@@ -244,6 +245,10 @@ export async function runWorker({
     try {
       await withShutdownTimeout(drain(), shutdownTimeoutMs, "draining the consumer");
     } catch (error) {
+      if (error instanceof WorkerShutdownError) {
+        drainTimeout = error;
+        throw error;
+      }
       throw failure ?? error;
     }
     if (failure) {
@@ -266,6 +271,12 @@ export async function runWorker({
         }
       }
     };
-    await withShutdownTimeout(closeResources(), shutdownTimeoutMs, "closing connections");
+    await withShutdownTimeout(closeResources(), shutdownTimeoutMs, "closing connections").catch(
+      (error: unknown) => {
+        if (!drainTimeout) {
+          throw error;
+        }
+      },
+    );
   }
 }

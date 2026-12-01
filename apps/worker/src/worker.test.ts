@@ -254,9 +254,10 @@ describe("worker", () => {
       vi.useFakeTimers();
       const { start, receive, shutdown, channel, connection, pool } = fixture();
       const processing = Promise.withResolvers<void>();
-      const stopped = expect(start({ sum: () => processing.promise }, 100)).rejects.toThrow(
-        "Worker shutdown timed out after 100 ms while draining the consumer",
-      );
+      const stopped = expect(start({ sum: () => processing.promise }, 100)).rejects.toMatchObject({
+        message: "Worker shutdown timed out after 100 ms while draining the consumer",
+        forceExit: true,
+      });
       (await receive)(delivery());
 
       shutdown.abort();
