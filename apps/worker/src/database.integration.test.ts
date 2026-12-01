@@ -11,7 +11,7 @@ function docker(...args: string[]): string {
 }
 
 it.skipIf(process.env.JOB_4_INTEGRATION !== "1")(
-  "allows only one concurrent PostgreSQL claim and increments attempts once",
+  "serializes claims, recovers expired leases, and enforces the three-attempt limit",
   async () => {
     const username = randomUUID();
     const password = randomUUID();
@@ -55,9 +55,11 @@ it.skipIf(process.env.JOB_4_INTEGRATION !== "1")(
         connectionTimeoutMillis: 1_000,
       });
       await vi.waitFor(() => pool?.query("SELECT 1"), { timeout: 30_000, interval: 250 });
-      await pool.query(
-        readFileSync(new URL("../../../db/migrations/001_init.sql", import.meta.url), "utf8"),
-      );
+      for (const migration of ["001_init.sql", "002_job_leases_and_dead_letter_pending.sql"]) {
+        await pool.query(
+          readFileSync(new URL(`../../../db/migrations/${migration}`, import.meta.url), "utf8"),
+        );
+      }
       const { rows } = await pool.query<{ id: string }>(
         "INSERT INTO jobs (type, payload) VALUES ('sum', '{\"numbers\":[1]}'::jsonb) RETURNING id",
       );
@@ -67,13 +69,66 @@ it.skipIf(process.env.JOB_4_INTEGRATION !== "1")(
       }
 
       const results = await Promise.all([claimJob(pool, jobId), claimJob(pool, jobId)]);
-      expect(results.filter((attempt) => attempt === 1)).toHaveLength(1);
-      expect(results.filter((attempt) => attempt === undefined)).toHaveLength(1);
-      const { rows: jobRows } = await pool.query(
-        "SELECT status, attempts FROM jobs WHERE id = $1",
+      const firstLease = results.find((lease) => lease !== undefined);
+      expect(results.filter((lease) => lease?.attempts === 1)).toHaveLength(1);
+      expect(results.filter((lease) => lease === undefined)).toHaveLength(1);
+      expect(firstLease?.owner).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+      const { rows: jobRows } = await pool.query<{
+        status: string;
+        attempts: number;
+        lease_owner: string;
+        lease_expires_at: Date;
+      }>("SELECT status, attempts, lease_owner, lease_expires_at FROM jobs WHERE id = $1", [jobId]);
+      expect(jobRows[0]).toMatchObject({
+        status: "processing",
+        attempts: 1,
+        lease_owner: firstLease?.owner,
+      });
+      expect(jobRows[0]?.lease_expires_at).toBeInstanceOf(Date);
+
+      await pool.query(
+        "UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1",
         [jobId],
       );
-      expect(jobRows).toEqual([{ status: "processing", attempts: 1 }]);
+      const recoveredLease = await claimJob(pool, jobId);
+      expect(recoveredLease).toMatchObject({ attempts: 2 });
+      expect(recoveredLease?.owner).not.toBe(firstLease?.owner);
+
+      const staleCompletion = await pool.query(
+        `UPDATE jobs SET status = 'completed', result = '{"sum":1}'::jsonb
+         WHERE id = $1 AND status = 'processing' AND lease_owner = $2 RETURNING id`,
+        [jobId, firstLease?.owner],
+      );
+      expect(staleCompletion.rows).toHaveLength(0);
+      const currentCompletion = await pool.query(
+        `UPDATE jobs SET status = 'completed', result = '{"sum":2}'::jsonb
+         WHERE id = $1 AND status = 'processing' AND lease_owner = $2 RETURNING id`,
+        [jobId, recoveredLease?.owner],
+      );
+      expect(currentCompletion.rows).toHaveLength(1);
+
+      const { rows: exhaustedRows } = await pool.query<{ id: string }>(
+        "INSERT INTO jobs (type, payload) VALUES ('sum', '{\"numbers\":[1]}'::jsonb) RETURNING id",
+      );
+      const exhaustedJobId = exhaustedRows[0]?.id;
+      if (!exhaustedJobId) {
+        throw new Error("Failed to create max-attempt integration-test job");
+      }
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        expect(await claimJob(pool, exhaustedJobId)).toMatchObject({ attempts: attempt });
+        await pool.query(
+          "UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1",
+          [exhaustedJobId],
+        );
+      }
+      expect(await claimJob(pool, exhaustedJobId)).toBeUndefined();
+      const { rows: exhaustedState } = await pool.query<{ status: string; attempts: number }>(
+        "UPDATE jobs SET status = 'dead_letter_pending' WHERE id = $1 RETURNING status, attempts",
+        [exhaustedJobId],
+      );
+      expect(exhaustedState).toEqual([{ status: "dead_letter_pending", attempts: 3 }]);
     } finally {
       await pool?.end();
       docker("rm", "--force", "--volumes", container);

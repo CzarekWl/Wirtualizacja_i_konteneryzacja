@@ -79,20 +79,28 @@ connectivity, declares the shared queues, and consumes `jobs` one message at a t
   close its connections. It exits with status 1 and reports the missing handler.
   The job's database status is unchanged. Before restarting the worker,
   register the appropriate handler to avoid repeatedly requeuing the job.
-- Before running a handler, the worker atomically changes a `pending` job to
-  `processing` and increments its database `attempts` count. Deliveries for jobs
-  that are already processing, completed, or otherwise not pending are
-  acknowledged without running the handler or changing the stored result.
+- Before running a handler, the worker atomically claims a `pending` job or a
+  `processing` job whose lease expired. Each claim assigns a unique lease owner,
+  sets a database-timed five-minute lease, and increments `attempts`. The worker
+  renews the lease while a handler is running. Completion and failure updates
+  require the current lease owner, so an expired worker cannot overwrite a
+  newer attempt.
+- A duplicate delivery while a processing lease is active is deferred through
+  `jobs.retry`; the duplicate does not increment `attempts` or run the handler.
+  Once the lease expires, a redelivery can claim and recover the job without
+  restarting PostgreSQL.
 - On success, the worker stores the handler result and changes the job to
-  `completed`. On failure, retryable jobs return to `pending` before the retry
-  publication, and jobs that exhaust their attempts are marked `failed` after
-  their dead-letter publication is confirmed.
+  `completed`. Retryable failures return the job to `pending` and are sent to
+  `jobs.retry`. Once three actual handler attempts have been made, the worker
+  stores `dead_letter_pending` before attempting dead-letter publication.
 - A successful handler is acknowledged. On failure, the worker publishes the
   next attempt to `jobs.retry`, which returns it to `jobs` after 10 seconds.
-  The retry message's attempt is derived from the database count. At attempt 3
-  or later, failed jobs go to `jobs.dead`. The worker acknowledges the original
-  delivery only after RabbitMQ confirms the replacement. If publication fails,
-  connection closure allows RabbitMQ to requeue the original.
+  Retry message attempts are derived from the database count. For
+  `dead_letter_pending` jobs, deliveries retry only publication to `jobs.dead`;
+  the handler is never run again and attempts remain capped at three. The
+  original is acknowledged only after the replacement or delayed retry has
+  been confirmed. If publication fails, connection closure allows RabbitMQ to
+  requeue the original.
 - On SIGINT or SIGTERM, the worker cancels consumption and waits for the active
   delivery to settle before closing its connections. Set
   `WORKER_SHUTDOWN_TIMEOUT_MS` to change the default 30-second limit for
@@ -100,6 +108,11 @@ connectivity, declares the shared queues, and consumes `jobs` one message at a t
   If either phase times out, the worker process exits with status 1 after
   attempting to close its connections.
   RabbitMQ can redeliver any delivery still unsettled when the connection closes.
+
+The database initialization scripts apply all files in `db/migrations` to a
+new database. For an existing database, apply
+`db/migrations/002_job_leases_and_dead_letter_pending.sql` once before starting
+the updated worker.
 
 ## API examples
 
