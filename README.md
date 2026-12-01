@@ -79,9 +79,17 @@ connectivity, declares the shared queues, and consumes `jobs` one message at a t
   close its connections. It exits with status 1 and reports the missing handler.
   The job's database status is unchanged. Before restarting the worker,
   register the appropriate handler to avoid repeatedly requeuing the job.
-- A registered handler must finish successfully before the worker acknowledges
-  the message. Unexpected consumer failures close the connection, allowing
-  RabbitMQ to requeue any unsettled delivery.
+- A successful handler is acknowledged. On failure, the worker publishes the
+  next attempt to `jobs.retry`, which returns it to `jobs` after 10 seconds.
+  At attempt 3 or later, failed jobs go to `jobs.dead`. The worker acknowledges
+  the original delivery only after RabbitMQ confirms the replacement. If
+  publication fails, connection closure allows RabbitMQ to requeue the original.
+- On SIGINT or SIGTERM, the worker cancels consumption and waits for the active
+  delivery to settle before closing its connections. Set
+  `WORKER_SHUTDOWN_TIMEOUT_MS` to change the default 30-second limit for
+  draining the consumer and for closing connections (applied to each phase).
+  If closing connections times out, the worker process exits with status 1.
+  RabbitMQ can redeliver any delivery still unsettled when the connection closes.
 
 ## API examples
 

@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "node:events";
 import { QUEUES, type JobMessage } from "@jobs/shared";
-import { connect, type ConsumeMessage } from "amqplib";
+import { connect, type ConfirmChannel, type ConsumeMessage } from "amqplib";
 import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runWorker } from "./worker.js";
@@ -48,9 +48,11 @@ function fixture() {
     ack: vi.fn(),
     nack: vi.fn(),
     cancel: vi.fn().mockResolvedValue({}),
+    close: vi.fn().mockResolvedValue(undefined),
+    sendToQueue: vi.fn<ConfirmChannel["sendToQueue"]>().mockReturnValue(true),
   });
   const connection = Object.assign(new EventEmitter(), {
-    createChannel: vi.fn().mockResolvedValue(channel),
+    createConfirmChannel: vi.fn().mockResolvedValue(channel),
     close: vi.fn().mockResolvedValue(undefined),
   });
   vi.mocked(Pool).mockImplementation(function () {
@@ -59,12 +61,16 @@ function fixture() {
   vi.mocked(connect).mockResolvedValue(
     connection as unknown as Awaited<ReturnType<typeof connect>>,
   );
-  const start = (handlers?: Parameters<typeof runWorker>[0]["handlers"]) =>
+  const start = (
+    handlers?: Parameters<typeof runWorker>[0]["handlers"],
+    shutdownTimeoutMs?: number,
+  ) =>
     runWorker({
       databaseUrl: "postgresql://localhost/jobs",
       rabbitMqUrl: "amqp://localhost",
       signal: shutdown.signal,
       handlers,
+      shutdownTimeoutMs,
     });
 
   return { shutdown, pool, channel, connection, receive: ready.promise, start };
@@ -76,6 +82,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.resetAllMocks();
 });
@@ -100,6 +107,9 @@ describe("worker", () => {
 
     shutdown.abort();
     await running;
+    expect(channel.cancel).toHaveBeenCalledExactlyOnceWith("worker");
+    expect(channel.cancel).toHaveBeenCalledBefore(channel.close);
+    expect(channel.close).toHaveBeenCalledBefore(connection.close);
     expect(connection.close).toHaveBeenCalledOnce();
     expect(pool.end).toHaveBeenCalledOnce();
   });
@@ -137,7 +147,8 @@ describe("worker", () => {
     cancelled.resolve();
     await failed;
     expect(channel.nack).toHaveBeenCalledExactlyOnceWith(message, false, true);
-    expect(channel.nack).toHaveBeenCalledBefore(connection.close);
+    expect(channel.nack).toHaveBeenCalledBefore(channel.close);
+    expect(channel.close).toHaveBeenCalledBefore(connection.close);
     expect(connection.close).toHaveBeenCalledOnce();
     expect(pool.end).toHaveBeenCalledOnce();
     expect(channel.consume).toHaveBeenCalledOnce();
@@ -207,18 +218,170 @@ describe("worker", () => {
     expect(pool.end).toHaveBeenCalledOnce();
   });
 
-  it("leaves an in-flight job unsettled on handler failure", async () => {
-    const { start, receive, channel, connection } = fixture();
-    const failed = expect(
-      start({ sum: vi.fn().mockRejectedValue(new Error("failed")) }),
-    ).rejects.toThrow("Job message handling failed");
-    (await receive)(delivery());
+  it("cancels the consumer and drains the handler before closing connections", async () => {
+    const { start, receive, shutdown, channel, connection, pool } = fixture();
+    const processing = Promise.withResolvers<void>();
+    const cancelled = Promise.withResolvers<void>();
+    channel.cancel.mockReturnValue(cancelled.promise);
+    const sum = vi.fn(() => processing.promise);
+    const running = start({ sum });
+    const onDelivery = await receive;
+    const message = delivery();
+    onDelivery(message);
 
-    await failed;
+    shutdown.abort();
+    await vi.waitFor(() => expect(channel.cancel).toHaveBeenCalledExactlyOnceWith("worker"));
+    onDelivery(delivery());
+    cancelled.resolve();
+    expect(sum).toHaveBeenCalledOnce();
     expect(channel.ack).not.toHaveBeenCalled();
     expect(channel.nack).not.toHaveBeenCalled();
-    expect(connection.close).toHaveBeenCalledOnce();
+    expect(channel.close).not.toHaveBeenCalled();
+    expect(connection.close).not.toHaveBeenCalled();
+    expect(pool.end).not.toHaveBeenCalled();
+
+    processing.resolve();
+    await running;
+    expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message);
+    expect(channel.ack).toHaveBeenCalledBefore(channel.close);
+    expect(channel.close).toHaveBeenCalledBefore(connection.close);
+    expect(channel.ack).toHaveBeenCalledBefore(pool.end);
   });
+
+  it.each(["success", "failure"])(
+    "leaves a timed-out job unsettled on late %s",
+    async (outcome) => {
+      vi.useFakeTimers();
+      const { start, receive, shutdown, channel, connection, pool } = fixture();
+      const processing = Promise.withResolvers<void>();
+      const stopped = expect(start({ sum: () => processing.promise }, 100)).rejects.toThrow(
+        "Worker shutdown timed out after 100 ms while draining the consumer",
+      );
+      (await receive)(delivery());
+
+      shutdown.abort();
+      await vi.advanceTimersByTimeAsync(100);
+      await stopped;
+      expect(channel.cancel).toHaveBeenCalledOnce();
+      expect(connection.close).toHaveBeenCalledOnce();
+      expect(pool.end).toHaveBeenCalledOnce();
+
+      if (outcome === "success") {
+        processing.resolve();
+      } else {
+        processing.reject(new Error("late failure"));
+      }
+      await vi.advanceTimersByTimeAsync(0);
+      expect(channel.ack).not.toHaveBeenCalled();
+      expect(channel.nack).not.toHaveBeenCalled();
+      expect(channel.sendToQueue).not.toHaveBeenCalled();
+    },
+  );
+
+  it("attempts PostgreSQL cleanup when closing RabbitMQ stalls", async () => {
+    vi.useFakeTimers();
+    const { start, receive, shutdown, connection, pool } = fixture();
+    const closed = Promise.withResolvers<void>();
+    connection.close.mockReturnValue(closed.promise);
+    const stopped = expect(start(undefined, 100)).rejects.toMatchObject({
+      message: "Worker shutdown timed out after 100 ms while closing connections",
+      forceExit: true,
+    });
+    await receive;
+
+    shutdown.abort();
+    await vi.advanceTimersByTimeAsync(100);
+    await stopped;
+    expect(connection.close).toHaveBeenCalledOnce();
+    expect(pool.end).toHaveBeenCalledOnce();
+    closed.resolve();
+  });
+
+  it.each([
+    { attempt: 1, queue: QUEUES.RETRY, nextAttempt: 2 },
+    { attempt: 2, queue: QUEUES.RETRY, nextAttempt: 3 },
+    { attempt: 3, queue: QUEUES.DEAD, nextAttempt: 3 },
+    { attempt: 5, queue: QUEUES.DEAD, nextAttempt: 5 },
+  ])(
+    "routes a failed attempt $attempt to $queue and keeps consuming",
+    async ({ attempt, queue, nextAttempt }) => {
+      const { start, receive, shutdown, channel, connection } = fixture();
+      const sum = vi
+        .fn()
+        .mockResolvedValue(undefined)
+        .mockImplementationOnce(() => {
+          throw new Error("handler failed");
+        });
+      const running = start({ sum });
+      const onDelivery = await receive;
+      const message = delivery(JSON.stringify({ ...sumJob, attempt }));
+      onDelivery(message);
+
+      expect(channel.sendToQueue).toHaveBeenCalledExactlyOnceWith(
+        queue,
+        expect.any(Buffer),
+        { contentType: "application/json", persistent: true, mandatory: true },
+        expect.any(Function),
+      );
+      const [, content] = channel.sendToQueue.mock.calls[0];
+      expect(JSON.parse(content.toString("utf8"))).toEqual({
+        ...sumJob,
+        attempt: nextAttempt,
+      });
+      expect(channel.ack).not.toHaveBeenCalled();
+      expect(channel.nack).not.toHaveBeenCalled();
+      channel.sendToQueue.mock.calls[0]?.[3]?.(null, {});
+      await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+
+      const next = delivery();
+      onDelivery(next);
+      await vi.waitFor(() => expect(channel.ack).toHaveBeenLastCalledWith(next));
+      expect(connection.close).not.toHaveBeenCalled();
+      shutdown.abort();
+      await running;
+    },
+  );
+
+  it("waits for retry publication confirmation before closing on abort", async () => {
+    const { start, receive, shutdown, channel, connection } = fixture();
+    const running = start({ sum: vi.fn().mockRejectedValue(new Error("handler failed")) });
+    const message = delivery();
+    (await receive)(message);
+    await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
+
+    shutdown.abort();
+    await vi.waitFor(() => expect(channel.cancel).toHaveBeenCalledOnce());
+    expect(connection.close).not.toHaveBeenCalled();
+    expect(channel.ack).not.toHaveBeenCalled();
+    channel.sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await running;
+    expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message);
+    expect(channel.ack).toHaveBeenCalledBefore(connection.close);
+  });
+
+  it.each(["rejected", "unroutable"])(
+    "leaves the original unsettled when publication is %s",
+    async (outcome) => {
+      const { start, receive, channel, connection } = fixture();
+      const failed = expect(
+        start({ sum: vi.fn().mockRejectedValue(new Error("handler failed")) }),
+      ).rejects.toThrow("Job message handling failed");
+      (await receive)(delivery());
+      await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
+
+      const confirm = channel.sendToQueue.mock.calls[0]?.[3];
+      if (outcome === "unroutable") {
+        channel.emit("return");
+        confirm?.(null, {});
+      } else {
+        confirm?.(new Error("publish failed"), {});
+      }
+      await failed;
+      expect(channel.ack).not.toHaveBeenCalled();
+      expect(channel.nack).not.toHaveBeenCalled();
+      expect(connection.close).toHaveBeenCalledOnce();
+    },
+  );
 
   it("cleans up when RabbitMQ cancels the subscription", async () => {
     const { start, receive, connection, pool } = fixture();

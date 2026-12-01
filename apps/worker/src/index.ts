@@ -1,6 +1,6 @@
 import process from "node:process";
 import { pathToFileURL } from "node:url";
-import { MissingJobHandlerError, runWorker } from "./worker.js";
+import { MissingJobHandlerError, runWorker, WorkerShutdownError } from "./worker.js";
 
 export { SHARED_PACKAGE_NAME } from "@jobs/shared";
 
@@ -27,14 +27,23 @@ async function main(): Promise<void> {
   process.once("SIGINT", onSignal);
   process.once("SIGTERM", onSignal);
   try {
-    await runWorker({ databaseUrl: DATABASE_URL, rabbitMqUrl, signal: shutdown.signal });
+    const timeout = process.env.WORKER_SHUTDOWN_TIMEOUT_MS;
+    await runWorker({
+      databaseUrl: DATABASE_URL,
+      rabbitMqUrl,
+      signal: shutdown.signal,
+      shutdownTimeoutMs: timeout === undefined ? undefined : Number(timeout),
+    });
   } catch (error) {
     console.error(
-      error instanceof MissingJobHandlerError
+      error instanceof MissingJobHandlerError || error instanceof WorkerShutdownError
         ? error.message
         : "Worker stopped after a connection, initialization, or message handling failure",
     );
     process.exitCode = 1;
+    if (error instanceof WorkerShutdownError && error.forceExit) {
+      process.exit(1);
+    }
   } finally {
     process.removeListener("SIGINT", onSignal);
     process.removeListener("SIGTERM", onSignal);

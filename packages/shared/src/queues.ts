@@ -34,7 +34,7 @@ interface PublishChannel {
   sendToQueue(
     queue: string,
     content: Buffer,
-    options: { contentType: string; persistent: boolean },
+    options: { contentType: string; persistent: boolean; mandatory?: boolean },
     callback: (error: unknown) => void,
   ): boolean;
   on(event: "error", listener: (error: Error) => void): void;
@@ -67,6 +67,7 @@ export function publishJob(
   channel: PublishChannel,
   queue: (typeof QUEUES)[keyof typeof QUEUES],
   message: JobMessage,
+  options?: { mandatory: boolean },
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     let pending = pendingByChannel.get(channel);
@@ -107,7 +108,7 @@ export function publishJob(
       channel.sendToQueue(
         queue,
         Buffer.from(JSON.stringify(message)),
-        { contentType: "application/json", persistent: true },
+        { contentType: "application/json", persistent: true, ...options },
         confirm,
       );
     } catch (error) {
