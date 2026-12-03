@@ -1,4 +1,4 @@
-import type { JobMessage } from "@jobs/shared";
+import { MAX_CSV_LENGTH, type JobMessage } from "@jobs/shared";
 
 export interface CsvStatsResult {
   count: number;
@@ -12,6 +12,9 @@ const DECIMAL_NUMBER = /^([+-]?)(\d+(?:\.\d*)?|\.\d+)(?:[eE]([+-]?\d+))?$/;
 // Binary64 rounds to infinity at this magnitude, halfway above MAX_VALUE.
 const OVERFLOW_DIGITS = (((1n << 54n) - 1n) << 970n).toString();
 const ROUNDING_SCALE = 1075;
+// Preserve the full range previously available to a maximum-length CSV
+// while bounding exponent expansion independently of each file's formatting.
+const MINIMUM_ORDER = -ROUNDING_SCALE - MAX_CSV_LENGTH;
 
 interface Decimal {
   negative: boolean;
@@ -20,7 +23,7 @@ interface Decimal {
   order: number;
 }
 
-function readDecimal(raw: string, rowNumber: number, minimumOrder: number): Decimal {
+function readDecimal(raw: string, rowNumber: number): Decimal {
   const match = DECIMAL_NUMBER.exec(raw);
   const mantissa = match?.[2];
   const invalidMessage = `CSV row ${rowNumber}: "value" must be a finite number`;
@@ -41,7 +44,7 @@ function readDecimal(raw: string, rowNumber: number, minimumOrder: number): Deci
   if (order > 308 || (order === 308 && digits >= OVERFLOW_DIGITS)) {
     throw new Error(invalidMessage);
   }
-  if (!Number.isSafeInteger(exponent) || order < minimumOrder) {
+  if (!Number.isSafeInteger(exponent) || order < MINIMUM_ORDER) {
     throw new Error(`CSV row ${rowNumber}: "value" exponent is below the supported range`);
   }
   return { negative, digits, exponent, order };
@@ -65,14 +68,33 @@ function roundDecimal(coefficient: bigint, exponent: number, divisor: bigint): n
     return 0;
   }
   const magnitude = coefficient < 0n ? -coefficient : coefficient;
-  const padding = Math.max(0, exponent + ROUNDING_SCALE);
-  const scaled = magnitude * 10n ** BigInt(padding);
+  const shift = exponent + ROUNDING_SCALE;
+  const scaled = shift > 0 ? magnitude * 10n ** BigInt(shift) : magnitude;
+  const denominator = shift < 0 ? divisor * 10n ** BigInt(-shift) : divisor;
   // Keep the side of any binary64 rounding midpoint, even when division
   // leaves a remainder beyond the decimal grid containing all midpoints.
-  const remainderDigit = scaled % divisor === 0n ? 0 : 1;
+  const remainderDigit = scaled % denominator === 0n ? 0 : 1;
   return Number(
-    `${coefficient < 0n ? "-" : ""}${scaled / divisor}${remainderDigit}e${exponent - padding - 1}`,
+    `${coefficient < 0n ? "-" : ""}${scaled / denominator}${remainderDigit}e-${ROUNDING_SCALE + 1}`,
   );
+}
+
+function mergeSubtotals(sorted: [number, bigint][], start: number, end: number): [number, bigint] {
+  if (end - start <= 1) {
+    return sorted[start] ?? [0, 0n];
+  }
+  // Merge nearby scales first to avoid shifting a large running total once
+  // per distinct exponent.
+  const middle = Math.floor((start + end) / 2);
+  const [upperScale, upper] = mergeSubtotals(sorted, start, middle);
+  const [lowerScale, lower] = mergeSubtotals(sorted, middle, end);
+  if (upper === 0n) {
+    return [lowerScale, lower];
+  }
+  if (lower === 0n) {
+    return [upperScale, upper];
+  }
+  return [lowerScale, upper * 10n ** BigInt(upperScale - lowerScale) + lower];
 }
 
 function* readCsvRows(csv: string): Generator<string[]> {
@@ -117,10 +139,6 @@ export function processCsvStatsJob(
   if (csv.trim() === "") {
     throw new Error("CSV input is empty");
   }
-  // Keep the decimal grid containing all binary64 midpoints, plus one
-  // decimal place per input character. This bounds exponent expansion by
-  // the input size while preserving every coefficient digit.
-  const minimumOrder = -ROUNDING_SCALE - csv.length;
 
   let rowNumber = 0;
   let columnCount = 0;
@@ -148,7 +166,7 @@ export function processCsvStatsJob(
     if (row.length !== columnCount) {
       throw new Error(`CSV row ${rowNumber}: expected ${columnCount} columns, got ${row.length}`);
     }
-    const value = readDecimal(row[valueIndex]?.trim() ?? "", rowNumber, minimumOrder);
+    const value = readDecimal(row[valueIndex]?.trim() ?? "", rowNumber);
     if (value.digits !== "0") {
       const coefficient = BigInt(value.digits) * (value.negative ? -1n : 1n);
       subtotals.set(value.exponent, (subtotals.get(value.exponent) ?? 0n) + coefficient);
@@ -165,16 +183,8 @@ export function processCsvStatsJob(
   if (!min || !max) {
     throw new Error("CSV has no data rows");
   }
-  let coefficient = 0n;
-  let exponent = 0;
-  // Combine scales from largest to smallest so each alignment only spans
-  // the gap to the next scale.
-  for (const [scale, subtotal] of [...subtotals].sort(([a], [b]) => b - a)) {
-    coefficient =
-      coefficient === 0n ? subtotal : coefficient * 10n ** BigInt(exponent - scale) + subtotal;
-    exponent = scale;
-  }
-
+  const sorted = [...subtotals].sort(([a], [b]) => b - a);
+  const [exponent, coefficient] = mergeSubtotals(sorted, 0, sorted.length);
   const sum = roundDecimal(coefficient, exponent, 1n);
   if (!Number.isFinite(sum)) {
     throw new Error("CSV sum exceeds the finite numeric range");

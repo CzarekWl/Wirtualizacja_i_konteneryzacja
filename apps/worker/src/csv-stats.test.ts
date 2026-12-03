@@ -137,16 +137,21 @@ describe("processCsvStatsJob", () => {
     });
   });
 
-  it("bounds exponent expansion by the CSV length", () => {
-    // Both inputs are 13 characters, allowing 13 places beyond 1075.
-    expect(processCsvStatsJob(job("value\n1e-1088"))).toEqual({
+  it.each(["", " "])("validates small values independently of trailing whitespace %j", (suffix) => {
+    const zeroStats = {
       count: 1,
       sum: 0,
       min: 0,
       max: 0,
       avg: 0,
-    });
-    expect(() => processCsvStatsJob(job("value\n1e-1089"))).toThrow(
+    };
+    expect(processCsvStatsJob(job(`value\n1e-1089${suffix}`))).toEqual(zeroStats);
+    expect(processCsvStatsJob(job(`value\n1e-201075${suffix}`))).toEqual(zeroStats);
+    const midpointPart = "0.00000000000000011102230246251565404236316680908203125";
+    expect(processCsvStatsJob(job(`value\n1\n${midpointPart}\n1e-201075${suffix}`)).sum).toBe(
+      1.0000000000000002,
+    );
+    expect(() => processCsvStatsJob(job(`value\n1e-201076${suffix}`))).toThrow(
       'CSV row 2: "value" exponent is below the supported range',
     );
   });
