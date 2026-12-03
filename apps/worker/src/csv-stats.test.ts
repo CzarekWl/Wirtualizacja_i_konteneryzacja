@@ -112,6 +112,45 @@ describe("processCsvStatsJob", () => {
     });
   });
 
+  it.each([
+    ["1e-1076", 1.0000000000000002],
+    ["-1e-1076", 1],
+  ])("rounds the sum and average on the correct side of a midpoint for %s", (tiny, rounded) => {
+    const sumMidpointPart = "0.00000000000000011102230246251565404236316680908203125";
+    const averageMidpointPart = "0.00000000000000033306690738754696212708950042724609375";
+    expect(processCsvStatsJob(job(`value\n1\n${sumMidpointPart}\n${tiny}`))).toMatchObject({
+      count: 3,
+      sum: rounded,
+    });
+    expect(processCsvStatsJob(job(`value\n3\n${averageMidpointPart}\n${tiny}`))).toMatchObject({
+      count: 3,
+      avg: rounded,
+    });
+  });
+
+  it("rounds to even when tiny terms on opposite sides cancel exactly", () => {
+    const midpointPart = "0.00000000000000011102230246251565404236316680908203125";
+    expect(processCsvStatsJob(job(`value\n1\n1e-1076\n${midpointPart}\n-10e-1077`))).toMatchObject({
+      count: 4,
+      sum: 1,
+      avg: 0.25,
+    });
+  });
+
+  it("bounds exponent expansion by the CSV length", () => {
+    // Both inputs are 13 characters, allowing 13 places beyond 1075.
+    expect(processCsvStatsJob(job("value\n1e-1088"))).toEqual({
+      count: 1,
+      sum: 0,
+      min: 0,
+      max: 0,
+      avg: 0,
+    });
+    expect(() => processCsvStatsJob(job("value\n1e-1089"))).toThrow(
+      'CSV row 2: "value" exponent is below the supported range',
+    );
+  });
+
   it.each(["1e308\n1e308\n-1e308", "1e308\n-1e308\n1e308"])(
     "returns finite statistics regardless of row order for %j",
     (values) => {

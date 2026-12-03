@@ -20,7 +20,7 @@ interface Decimal {
   order: number;
 }
 
-function readDecimal(raw: string, rowNumber: number): Decimal {
+function readDecimal(raw: string, rowNumber: number, minimumOrder: number): Decimal {
   const match = DECIMAL_NUMBER.exec(raw);
   const mantissa = match?.[2];
   const invalidMessage = `CSV row ${rowNumber}: "value" must be a finite number`;
@@ -41,9 +41,7 @@ function readDecimal(raw: string, rowNumber: number): Decimal {
   if (order > 308 || (order === 308 && digits >= OVERFLOW_DIGITS)) {
     throw new Error(invalidMessage);
   }
-  // Reject extreme negative exponents before allocating powers of ten. The
-  // coefficient can still use every digit supplied in the CSV.
-  if (!Number.isSafeInteger(exponent) || order < -ROUNDING_SCALE) {
+  if (!Number.isSafeInteger(exponent) || order < minimumOrder) {
     throw new Error(`CSV row ${rowNumber}: "value" exponent is below the supported range`);
   }
   return { negative, digits, exponent, order };
@@ -119,6 +117,10 @@ export function processCsvStatsJob(
   if (csv.trim() === "") {
     throw new Error("CSV input is empty");
   }
+  // Keep the decimal grid containing all binary64 midpoints, plus one
+  // decimal place per input character. This bounds exponent expansion by
+  // the input size while preserving every coefficient digit.
+  const minimumOrder = -ROUNDING_SCALE - csv.length;
 
   let rowNumber = 0;
   let columnCount = 0;
@@ -146,7 +148,7 @@ export function processCsvStatsJob(
     if (row.length !== columnCount) {
       throw new Error(`CSV row ${rowNumber}: expected ${columnCount} columns, got ${row.length}`);
     }
-    const value = readDecimal(row[valueIndex]?.trim() ?? "", rowNumber);
+    const value = readDecimal(row[valueIndex]?.trim() ?? "", rowNumber, minimumOrder);
     if (value.digits !== "0") {
       const coefficient = BigInt(value.digits) * (value.negative ? -1n : 1n);
       subtotals.set(value.exponent, (subtotals.get(value.exponent) ?? 0n) + coefficient);
