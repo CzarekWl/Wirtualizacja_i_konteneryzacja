@@ -1458,7 +1458,7 @@ describe("worker", () => {
       status: "pending",
       attempts: 1,
       result: null,
-      error: "CSV row 3: sum exceeds the finite numeric range",
+      error: "CSV sum exceeds the finite numeric range",
     });
     expect(channel.ack).not.toHaveBeenCalled();
     expect(channel.nack).not.toHaveBeenCalled();

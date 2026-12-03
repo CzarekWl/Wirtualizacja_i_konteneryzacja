@@ -55,6 +55,39 @@ describe("processCsvStatsJob", () => {
     expect(processCsvStatsJob(job(csv))).toEqual({ count: 1, sum: 5, min: 5, max: 5, avg: 5 });
   });
 
+  it("preserves a small value when large values cancel", () => {
+    expect(processCsvStatsJob(job("value\n1e16\n1\n-1e16"))).toEqual({
+      count: 3,
+      sum: 1,
+      min: -1e16,
+      max: 1e16,
+      avg: 1 / 3,
+    });
+  });
+
+  it.each(["1e308\n1e308\n-1e308", "1e308\n-1e308\n1e308"])(
+    "returns finite statistics regardless of row order for %j",
+    (values) => {
+      expect(processCsvStatsJob(job(`value\n${values}`))).toEqual({
+        count: 3,
+        sum: 1e308,
+        min: -1e308,
+        max: 1e308,
+        avg: 1e308 / 3,
+      });
+    },
+  );
+
+  it("retains a subnormal value when all larger values cancel", () => {
+    expect(processCsvStatsJob(job("value\n1\n5e-324\n-1"))).toEqual({
+      count: 3,
+      sum: Number.MIN_VALUE,
+      min: -1,
+      max: 1,
+      avg: 0,
+    });
+  });
+
   it.each([
     ["", "CSV input is empty"],
     [" \r\n\t", "CSV input is empty"],
@@ -73,8 +106,8 @@ describe("processCsvStatsJob", () => {
     ["value\nNaN", 'CSV row 2: "value" must be a finite number'],
     ["value\nInfinity", 'CSV row 2: "value" must be a finite number'],
     ["value\n1e309", 'CSV row 2: "value" must be a finite number'],
-    ["value\n1e308\n1e308", "CSV row 3: sum exceeds the finite numeric range"],
-    ["value\n-1e308\n-1e308", "CSV row 3: sum exceeds the finite numeric range"],
+    ["value\n1e308\n1e308", "CSV sum exceeds the finite numeric range"],
+    ["value\n-1e308\n-1e308", "CSV sum exceeds the finite numeric range"],
   ])("rejects CSV %j with a readable error", (csv, error) => {
     expect(() => processCsvStatsJob(job(csv))).toThrow(error);
   });

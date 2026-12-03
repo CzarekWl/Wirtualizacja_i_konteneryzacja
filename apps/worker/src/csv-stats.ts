@@ -10,6 +10,27 @@ export interface CsvStatsResult {
 
 const DECIMAL_NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
+// Every finite binary64 value is an integer multiple of 2^-1074.
+function toSumUnits(value: number, bits: DataView): bigint {
+  bits.setFloat64(0, value);
+  const encoded = bits.getBigUint64(0);
+  const exponent = (encoded >> 52n) & 0x7ffn;
+  const fraction = encoded & ((1n << 52n) - 1n);
+  const units = exponent === 0n ? fraction : ((1n << 52n) | fraction) << (exponent - 1n);
+  return value < 0 ? -units : units;
+}
+
+const SUM_UNITS_TO_DECIMAL = 10n * 5n ** 1074n;
+
+function fromSumUnits(units: bigint, divisor: bigint): number {
+  const magnitude = units < 0n ? -units : units;
+  const scaled = magnitude * SUM_UNITS_TO_DECIMAL;
+  // All binary64 rounding midpoints lie on the 10^-1075 grid. An extra
+  // nonzero digit keeps a fractional remainder on its side of a midpoint.
+  const remainderDigit = scaled % divisor === 0n ? 0 : 1;
+  return Number(`${units < 0n ? "-" : ""}${scaled / divisor}${remainderDigit}e-1076`);
+}
+
 function* readCsvRows(csv: string): Generator<string[]> {
   // Match a quoted or unquoted field starting exactly at the current position.
   const field = /"((?:[^"]|"")*)"|([^",\r\n]*)/y;
@@ -57,7 +78,8 @@ export function processCsvStatsJob(
   let columnCount = 0;
   let valueIndex = -1;
   let count = 0;
-  let sum = 0;
+  let sumUnits = 0n;
+  const bits = new DataView(new ArrayBuffer(8));
   let min = Infinity;
   let max = -Infinity;
 
@@ -85,10 +107,7 @@ export function processCsvStatsJob(
       throw new Error(`CSV row ${rowNumber}: "value" must be a finite number`);
     }
 
-    sum += value;
-    if (!Number.isFinite(sum)) {
-      throw new Error(`CSV row ${rowNumber}: sum exceeds the finite numeric range`);
-    }
+    sumUnits += toSumUnits(value, bits);
     count += 1;
     min = Math.min(min, value);
     max = Math.max(max, value);
@@ -97,5 +116,9 @@ export function processCsvStatsJob(
   if (count === 0) {
     throw new Error("CSV has no data rows");
   }
-  return { count, sum, min, max, avg: sum / count };
+  const sum = fromSumUnits(sumUnits, 1n);
+  if (!Number.isFinite(sum)) {
+    throw new Error("CSV sum exceeds the finite numeric range");
+  }
+  return { count, sum, min, max, avg: fromSumUnits(sumUnits, BigInt(count)) };
 }
