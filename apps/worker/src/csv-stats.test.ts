@@ -47,6 +47,13 @@ describe("processCsvStatsJob", () => {
     );
   });
 
+  it("reports the record number of an unterminated quoted field", () => {
+    const csv = 'label,value\r\n"first\r\nrecord",2\r\n"unterminated,3';
+    expect(() => processCsvStatsJob(job(csv))).toThrow(
+      /^CSV row 3: malformed field or missing separator$/,
+    );
+  });
+
   it("processes a quoted field at the shared CSV size limit", () => {
     const prefix = 'label,value\n"';
     const suffix = '",5';
