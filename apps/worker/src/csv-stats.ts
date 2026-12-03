@@ -8,27 +8,73 @@ export interface CsvStatsResult {
   avg: number;
 }
 
-const DECIMAL_NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const DECIMAL_NUMBER = /^([+-]?)(\d+(?:\.\d*)?|\.\d+)(?:[eE]([+-]?\d+))?$/;
+// Binary64 rounds to infinity at this magnitude, halfway above MAX_VALUE.
+const OVERFLOW_DIGITS = (((1n << 54n) - 1n) << 970n).toString();
+const ROUNDING_SCALE = 1075;
 
-// Every finite binary64 value is an integer multiple of 2^-1074.
-function toSumUnits(value: number, bits: DataView): bigint {
-  bits.setFloat64(0, value);
-  const encoded = bits.getBigUint64(0);
-  const exponent = (encoded >> 52n) & 0x7ffn;
-  const fraction = encoded & ((1n << 52n) - 1n);
-  const units = exponent === 0n ? fraction : ((1n << 52n) | fraction) << (exponent - 1n);
-  return value < 0 ? -units : units;
+interface Decimal {
+  negative: boolean;
+  digits: string;
+  exponent: number;
+  order: number;
 }
 
-const SUM_UNITS_TO_DECIMAL = 10n * 5n ** 1074n;
+function readDecimal(raw: string, rowNumber: number): Decimal {
+  const match = DECIMAL_NUMBER.exec(raw);
+  const mantissa = match?.[2];
+  const invalidMessage = `CSV row ${rowNumber}: "value" must be a finite number`;
+  if (mantissa === undefined) {
+    throw new Error(invalidMessage);
+  }
+  const negative = match?.[1] === "-";
+  const point = mantissa.indexOf(".");
+  const fractionLength = point === -1 ? 0 : mantissa.length - point - 1;
+  const significant = mantissa.replace(".", "").replace(/^0+/, "");
+  if (significant === "") {
+    return { negative, digits: "0", exponent: 0, order: -Infinity };
+  }
 
-function fromSumUnits(units: bigint, divisor: bigint): number {
-  const magnitude = units < 0n ? -units : units;
-  const scaled = magnitude * SUM_UNITS_TO_DECIMAL;
-  // All binary64 rounding midpoints lie on the 10^-1075 grid. An extra
-  // nonzero digit keeps a fractional remainder on its side of a midpoint.
+  const digits = significant.replace(/(?<=[1-9])0+$/, "");
+  const exponent = Number(match?.[3] ?? "0") - fractionLength + significant.length - digits.length;
+  const order = exponent + digits.length - 1;
+  if (order > 308 || (order === 308 && digits >= OVERFLOW_DIGITS)) {
+    throw new Error(invalidMessage);
+  }
+  // Reject extreme negative exponents before allocating powers of ten. The
+  // coefficient can still use every digit supplied in the CSV.
+  if (!Number.isSafeInteger(exponent) || order < -ROUNDING_SCALE) {
+    throw new Error(`CSV row ${rowNumber}: "value" exponent is below the supported range`);
+  }
+  return { negative, digits, exponent, order };
+}
+
+function compareDecimals(left: Decimal, right: Decimal): number {
+  if (left.negative !== right.negative) {
+    return left.negative ? -1 : 1;
+  }
+  const magnitude =
+    left.order === right.order
+      ? Number(left.digits > right.digits) - Number(left.digits < right.digits)
+      : left.order < right.order
+        ? -1
+        : 1;
+  return left.negative ? -magnitude : magnitude;
+}
+
+function roundDecimal(coefficient: bigint, exponent: number, divisor: bigint): number {
+  if (coefficient === 0n) {
+    return 0;
+  }
+  const magnitude = coefficient < 0n ? -coefficient : coefficient;
+  const padding = Math.max(0, exponent + ROUNDING_SCALE);
+  const scaled = magnitude * 10n ** BigInt(padding);
+  // Keep the side of any binary64 rounding midpoint, even when division
+  // leaves a remainder beyond the decimal grid containing all midpoints.
   const remainderDigit = scaled % divisor === 0n ? 0 : 1;
-  return Number(`${units < 0n ? "-" : ""}${scaled / divisor}${remainderDigit}e-1076`);
+  return Number(
+    `${coefficient < 0n ? "-" : ""}${scaled / divisor}${remainderDigit}e${exponent - padding - 1}`,
+  );
 }
 
 function* readCsvRows(csv: string): Generator<string[]> {
@@ -78,10 +124,9 @@ export function processCsvStatsJob(
   let columnCount = 0;
   let valueIndex = -1;
   let count = 0;
-  let sumUnits = 0n;
-  const bits = new DataView(new ArrayBuffer(8));
-  let min = Infinity;
-  let max = -Infinity;
+  const subtotals = new Map<number, bigint>();
+  let min: Decimal | undefined;
+  let max: Decimal | undefined;
 
   for (const row of readCsvRows(csv)) {
     rowNumber += 1;
@@ -101,24 +146,42 @@ export function processCsvStatsJob(
     if (row.length !== columnCount) {
       throw new Error(`CSV row ${rowNumber}: expected ${columnCount} columns, got ${row.length}`);
     }
-    const raw = row[valueIndex]?.trim() ?? "";
-    const value = Number(raw);
-    if (!DECIMAL_NUMBER.test(raw) || !Number.isFinite(value)) {
-      throw new Error(`CSV row ${rowNumber}: "value" must be a finite number`);
+    const value = readDecimal(row[valueIndex]?.trim() ?? "", rowNumber);
+    if (value.digits !== "0") {
+      const coefficient = BigInt(value.digits) * (value.negative ? -1n : 1n);
+      subtotals.set(value.exponent, (subtotals.get(value.exponent) ?? 0n) + coefficient);
     }
-
-    sumUnits += toSumUnits(value, bits);
     count += 1;
-    min = Math.min(min, value);
-    max = Math.max(max, value);
+    if (!min || compareDecimals(value, min) < 0) {
+      min = value;
+    }
+    if (!max || compareDecimals(value, max) > 0) {
+      max = value;
+    }
   }
 
-  if (count === 0) {
+  if (!min || !max) {
     throw new Error("CSV has no data rows");
   }
-  const sum = fromSumUnits(sumUnits, 1n);
+  let coefficient = 0n;
+  let exponent = 0;
+  // Combine scales from largest to smallest so each alignment only spans
+  // the gap to the next scale.
+  for (const [scale, subtotal] of [...subtotals].sort(([a], [b]) => b - a)) {
+    coefficient =
+      coefficient === 0n ? subtotal : coefficient * 10n ** BigInt(exponent - scale) + subtotal;
+    exponent = scale;
+  }
+
+  const sum = roundDecimal(coefficient, exponent, 1n);
   if (!Number.isFinite(sum)) {
     throw new Error("CSV sum exceeds the finite numeric range");
   }
-  return { count, sum, min, max, avg: fromSumUnits(sumUnits, BigInt(count)) };
+  return {
+    count,
+    sum,
+    min: Number(`${min.negative ? "-" : ""}${min.digits}e${min.exponent}`),
+    max: Number(`${max.negative ? "-" : ""}${max.digits}e${max.exponent}`),
+    avg: roundDecimal(coefficient, exponent, BigInt(count)),
+  };
 }

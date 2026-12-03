@@ -72,6 +72,46 @@ describe("processCsvStatsJob", () => {
     });
   });
 
+  it("preserves integer digits beyond the safe integer range before cancellation", () => {
+    expect(processCsvStatsJob(job("value\n9007199254740993\n-9007199254740992"))).toEqual({
+      count: 2,
+      sum: 1,
+      min: -9007199254740992,
+      max: 9007199254740992,
+      avg: 0.5,
+    });
+  });
+
+  it.each(["0.1\n0.2\n-0.3", "1e-1\n20e-2\n-3e-1"])(
+    "cancels decimal fractions exactly for %j",
+    (values) => {
+      expect(processCsvStatsJob(job(`value\n${values}`))).toEqual({
+        count: 3,
+        sum: 0,
+        min: -0.3,
+        max: 0.2,
+        avg: 0,
+      });
+    },
+  );
+
+  it("handles huge exponents without expanding them into decimal digits", () => {
+    const exponent = "9".repeat(20_000);
+    expect(() => processCsvStatsJob(job(`value\n1e${exponent}`))).toThrow(
+      'CSV row 2: "value" must be a finite number',
+    );
+    expect(() => processCsvStatsJob(job(`value\n1e-${exponent}`))).toThrow(
+      'CSV row 2: "value" exponent is below the supported range',
+    );
+    expect(processCsvStatsJob(job(`value\n0e${exponent}\n0e-${exponent}`))).toEqual({
+      count: 2,
+      sum: 0,
+      min: 0,
+      max: 0,
+      avg: 0,
+    });
+  });
+
   it.each(["1e308\n1e308\n-1e308", "1e308\n-1e308\n1e308"])(
     "returns finite statistics regardless of row order for %j",
     (values) => {
