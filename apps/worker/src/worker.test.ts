@@ -4,6 +4,7 @@ import { JobMessage, QUEUES, type JobMessage as JobMessageType } from "@jobs/sha
 import { connect, type ConfirmChannel, type ConsumeMessage } from "amqplib";
 import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { processCsvStatsJob } from "./csv-stats.js";
 import { processSumJob, runWorker } from "./worker.js";
 
 vi.mock("amqplib", () => ({ connect: vi.fn() }));
@@ -50,7 +51,10 @@ interface JobDatabaseState {
   leaseActive: boolean;
 }
 
-function fixture(initial: Partial<JobDatabaseState> & { state?: JobDatabaseState } = {}) {
+function fixture(
+  initial: Partial<JobDatabaseState> & { state?: JobDatabaseState } = {},
+  storedJob: JobMessageType = sumJob,
+) {
   const shutdown = new AbortController();
   const state = initial.state ?? {
     status: initial.status ?? "pending",
@@ -69,9 +73,9 @@ function fixture(initial: Partial<JobDatabaseState> & { state?: JobDatabaseState
         return Promise.resolve({
           rows: [
             {
-              id: sumJob.jobId,
-              type: "sum",
-              payload: sumJob.payload,
+              id: storedJob.jobId,
+              type: storedJob.type,
+              payload: storedJob.payload,
               status: state.status,
               attempts: state.attempts,
               error: state.error,
@@ -168,9 +172,9 @@ function fixture(initial: Partial<JobDatabaseState> & { state?: JobDatabaseState
         return Promise.resolve({
           rows: [
             {
-              id: sumJob.jobId,
-              type: "sum",
-              payload: sumJob.payload,
+              id: storedJob.jobId,
+              type: storedJob.type,
+              payload: storedJob.payload,
               status: state.status,
               attempts: state.attempts,
               error: state.error,
@@ -1387,6 +1391,147 @@ describe("worker", () => {
     shutdown.abort();
     await running;
   });
+
+  it("persists CSV statistics before acknowledging the delivery", async () => {
+    const job = { ...csvStatsJob, payload: { csv: "value\n-2\n3\n5" } };
+    const { start, receive, shutdown, channel, state } = fixture({}, job);
+    channel.ack.mockImplementation(() => {
+      expect(state.status).toBe("completed");
+      expect(JSON.parse(state.result ?? "null")).toEqual({
+        count: 3,
+        sum: 6,
+        min: -2,
+        max: 5,
+        avg: 2,
+      });
+    });
+    const running = start({ csv_stats: processCsvStatsJob });
+    const message = delivery(JSON.stringify(job));
+    (await receive)(message);
+
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+    expect(channel.sendToQueue).not.toHaveBeenCalled();
+    shutdown.abort();
+    await running;
+  });
+
+  it.each(["", "value\n1\u0000", "value\n\uD800"])(
+    "rejects a CSV payload outside the shared schema (%j) before claiming it",
+    async (csv) => {
+      const job = { ...csvStatsJob, payload: { csv } };
+      const { start, receive, shutdown, channel, pool } = fixture({}, job);
+      const csvStats = vi.fn(processCsvStatsJob);
+      const running = start({ csv_stats: csvStats });
+      const message = delivery(JSON.stringify(job));
+      (await receive)(message);
+
+      shutdown.abort();
+      await running;
+      expect(channel.nack).toHaveBeenCalledExactlyOnceWith(message, false, false);
+      expect(channel.ack).not.toHaveBeenCalled();
+      expect(channel.sendToQueue).not.toHaveBeenCalled();
+      expect(csvStats).not.toHaveBeenCalled();
+      expect(pool.query).toHaveBeenCalledExactlyOnceWith("SELECT 1");
+    },
+  );
+
+  it("preserves the CSV retry when the delivery channel closes before confirmation", async () => {
+    const job = { ...csvStatsJob, payload: { csv: "value\n1e308\n1e308" } };
+    const { start, receive, channel, pool, state } = fixture({}, job);
+    const stopped = expect(start({ csv_stats: processCsvStatsJob })).rejects.toThrow(
+      "RabbitMQ channel closed",
+    );
+    (await receive)(delivery(JSON.stringify(job)));
+
+    await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
+    const [queue, body, , confirm] = channel.sendToQueue.mock.calls[0];
+    expect(queue).toBe(QUEUES.RETRY);
+    expect(JSON.parse(body.toString("utf8"))).toEqual({ ...job, attempt: 2 });
+    if (!confirm) {
+      throw new Error("Missing RabbitMQ retry confirmation callback");
+    }
+    channel.emit("close");
+    confirm(null, {});
+    await stopped;
+
+    expect(state).toMatchObject({
+      status: "pending",
+      attempts: 1,
+      result: null,
+      error: "CSV row 3: sum exceeds the finite numeric range",
+    });
+    expect(channel.ack).not.toHaveBeenCalled();
+    expect(channel.nack).not.toHaveBeenCalled();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("dead-letters an expired CSV job after its final attempt using the stored payload", async () => {
+    const job = { ...csvStatsJob, attempt: 3, payload: { csv: "value\n5" } };
+    const { start, receive, shutdown, channel, state } = fixture(
+      { attempts: 3, status: "processing", leaseActive: false },
+      job,
+    );
+    const csvStats = vi.fn(processCsvStatsJob);
+    const running = start({ csv_stats: csvStats });
+    const message = delivery(JSON.stringify({ ...job, payload: { csv: "value\n99" } }));
+    (await receive)(message);
+
+    await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
+    const [queue, body, , confirm] = channel.sendToQueue.mock.calls[0];
+    expect(queue).toBe(QUEUES.DEAD);
+    expect(JSON.parse(body.toString("utf8"))).toEqual(job);
+    expect(state).toMatchObject({ status: "dead_letter_pending", attempts: 3, result: null });
+    expect(csvStats).not.toHaveBeenCalled();
+    expect(channel.ack).not.toHaveBeenCalled();
+
+    if (!confirm) {
+      throw new Error("Missing RabbitMQ dead-letter confirmation callback");
+    }
+    confirm(null, {});
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+    expect(state).toMatchObject({ status: "failed", attempts: 3 });
+    shutdown.abort();
+    await running;
+  });
+
+  it.each([
+    { attempts: 0, queue: QUEUES.RETRY, statusBeforeConfirm: "pending", status: "pending" },
+    {
+      attempts: 2,
+      queue: QUEUES.DEAD,
+      statusBeforeConfirm: "dead_letter_pending",
+      status: "failed",
+    },
+  ])(
+    "routes invalid CSV to $queue before acknowledging it",
+    async ({ attempts, queue, statusBeforeConfirm, status }) => {
+      const job = { ...csvStatsJob, attempt: attempts + 1, payload: { csv: "value\noops" } };
+      const { start, receive, shutdown, channel, state } = fixture({ attempts }, job);
+      const running = start({ csv_stats: processCsvStatsJob });
+      const message = delivery(JSON.stringify(job));
+      (await receive)(message);
+
+      await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
+      const publication = channel.sendToQueue.mock.calls[0];
+      expect(publication?.[0]).toBe(queue);
+      expect(JSON.parse(publication?.[1].toString("utf8") ?? "null")).toEqual({
+        ...job,
+        attempt: queue === QUEUES.RETRY ? job.attempt + 1 : job.attempt,
+      });
+      expect(channel.ack).not.toHaveBeenCalled();
+      expect(state).toMatchObject({
+        status: statusBeforeConfirm,
+        error: 'CSV row 2: "value" must be a finite number',
+        result: null,
+      });
+
+      publication?.[3]?.(null, {});
+      await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message));
+      expect(state.status).toBe(status);
+      shutdown.abort();
+      await running;
+    },
+  );
 
   it("does not settle a missing-handler job if channel cancellation races with close", async () => {
     const { start, receive, channel, connection, pool } = fixture();

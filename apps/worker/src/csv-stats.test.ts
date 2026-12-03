@@ -1,0 +1,81 @@
+import { JobMessage } from "@jobs/shared";
+import { describe, expect, it } from "vitest";
+import { processCsvStatsJob } from "./csv-stats.js";
+
+function job(csv: string): Extract<JobMessage, { type: "csv_stats" }> {
+  return {
+    version: 1,
+    jobId: "8f798bb8-e68c-4c80-b6a4-fba706ecb4c8",
+    attempt: 1,
+    type: "csv_stats",
+    payload: { csv },
+  };
+}
+
+describe("processCsvStatsJob", () => {
+  it("uses the value column from the header and aggregates several rows", () => {
+    expect(processCsvStatsJob(job("label,value,extra\na,10,9\nb,20,8\nc,30,7\n"))).toEqual({
+      count: 3,
+      sum: 60,
+      min: 10,
+      max: 30,
+      avg: 20,
+    });
+  });
+
+  it("handles negative decimals and scientific notation", () => {
+    expect(processCsvStatsJob(job("value\n -4.5 \n+.5\n-2e0"))).toEqual({
+      count: 3,
+      sum: -6,
+      min: -4.5,
+      max: 0.5,
+      avg: -2,
+    });
+  });
+
+  it("handles a BOM, CRLF, escaped quotes, and quoted multiline fields", () => {
+    const csv =
+      '\uFEFF"label","value"\r\n"comma, emoji 😀","2"\r\n"two\r\nlines and ""quotes""",4\r\n';
+    expect(JobMessage.safeParse(job(csv)).success).toBe(true);
+    expect(processCsvStatsJob(job(csv))).toEqual({ count: 2, sum: 6, min: 2, max: 4, avg: 3 });
+  });
+
+  it("reports the CSV record number after an embedded newline", () => {
+    const csv = 'label,value\r\n"first\r\nrecord",2\r\nsecond,nope';
+    expect(() => processCsvStatsJob(job(csv))).toThrow(
+      'CSV row 3: "value" must be a finite number',
+    );
+  });
+
+  it("processes a quoted field at the shared CSV size limit", () => {
+    const prefix = 'label,value\n"';
+    const suffix = '",5';
+    const csv = prefix + "x".repeat(200_000 - prefix.length - suffix.length) + suffix;
+    expect(JobMessage.safeParse(job(csv)).success).toBe(true);
+    expect(processCsvStatsJob(job(csv))).toEqual({ count: 1, sum: 5, min: 5, max: 5, avg: 5 });
+  });
+
+  it.each([
+    ["", "CSV input is empty"],
+    [" \r\n\t", "CSV input is empty"],
+    ["label,amount\nx,1", 'CSV header is missing the "value" column'],
+    ["value,value\n1,2", 'CSV header has multiple "value" columns'],
+    ["value\n", "CSV has no data rows"],
+    ["label,value\nx", "CSV row 2: expected 2 columns, got 1"],
+    ["value\n1,2", "CSV row 2: expected 1 columns, got 2"],
+    ['label,value\n"unclosed,1', "CSV row 2: malformed field"],
+    ['label,value\nx"y,1', "CSV row 2: malformed field"],
+    ['label,value\n"x"y,1', "CSV row 2: malformed field"],
+    ["value\n1\n\n2", 'CSV row 3: "value" must be a finite number'],
+    ["label,value\nx,", 'CSV row 2: "value" must be a finite number'],
+    ["value\nabc", 'CSV row 2: "value" must be a finite number'],
+    ["value\n0x10", 'CSV row 2: "value" must be a finite number'],
+    ["value\nNaN", 'CSV row 2: "value" must be a finite number'],
+    ["value\nInfinity", 'CSV row 2: "value" must be a finite number'],
+    ["value\n1e309", 'CSV row 2: "value" must be a finite number'],
+    ["value\n1e308\n1e308", "CSV row 3: sum exceeds the finite numeric range"],
+    ["value\n-1e308\n-1e308", "CSV row 3: sum exceeds the finite numeric range"],
+  ])("rejects CSV %j with a readable error", (csv, error) => {
+    expect(() => processCsvStatsJob(job(csv))).toThrow(error);
+  });
+});
