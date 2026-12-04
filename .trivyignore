@@ -1,0 +1,7 @@
+# The distroless Debian 13 base ships libssl3t64 3.5.9-1~deb13u1. Debian fixed
+# these QUIC denial-of-service issues in 3.5.10-1~deb13u1, but the distroless
+# image has not been rebuilt yet. Node does not load libssl (verified with
+# process.report.getReport().sharedObjects) and the API does not use QUIC/TLS.
+# Remove this ignore after the distroless base is rebuilt with the fix.
+CVE-2026-107494 exp:2026-12-18
+CVE-2026-124709 exp:2026-12-18
