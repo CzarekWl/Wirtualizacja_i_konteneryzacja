@@ -66,6 +66,7 @@ services:
     build:
       context: .
       dockerfile: apps/worker/Dockerfile
+    stop_grace_period: 70s
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       RABBITMQ_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672
