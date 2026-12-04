@@ -19,8 +19,8 @@ cp .env.example .env
 
 Set `POSTGRES_USER`, `POSTGRES_DB`, `POSTGRES_PASSWORD`, `RABBITMQ_USER`, and
 `RABBITMQ_PASSWORD` in `.env`. `DATABASE_URL` is constructed from the
-PostgreSQL user, password, and database values in that file. Use a URL-safe
-PostgreSQL password.
+PostgreSQL user, password, and database values in that file. Use URL-safe
+PostgreSQL and RabbitMQ passwords.
 
 Install dependencies and build the project:
 
@@ -63,6 +63,20 @@ pnpm dev:worker
 ```
 
 Each command starts its own shared watcher.
+
+### Run the API image
+
+Build and start the API together with PostgreSQL and RabbitMQ:
+
+```sh
+docker compose --profile app up -d --build
+```
+
+The API is available at `http://localhost:3000`. Stop the stack with
+`docker compose --profile app down`. The runtime image is distroless and runs
+as a non-root user, so it has no shell; use `docker compose logs api` for
+output. Port 3000 must be free, so stop `pnpm dev` or `pnpm dev:api` before
+using this profile.
 
 ## Worker delivery behavior
 
