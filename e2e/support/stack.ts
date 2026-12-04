@@ -26,14 +26,15 @@ export async function startStack(): Promise<E2EStack> {
   const cleanups: Array<() => Promise<unknown>> = [];
   let workerAbort: AbortController | undefined;
   let workerDone: Promise<void> | undefined;
+  let workerError: unknown;
+  let workerFailed = false;
 
   const close = async (): Promise<void> => {
     const failures: unknown[] = [];
     workerAbort?.abort();
-    try {
-      await workerDone;
-    } catch (error) {
-      failures.push(error);
+    await workerDone;
+    if (workerFailed) {
+      failures.push(workerError);
     }
     for (const cleanup of cleanups.splice(0)) {
       try {
@@ -72,8 +73,6 @@ export async function startStack(): Promise<E2EStack> {
     await declareQueues(channel);
 
     workerAbort = new AbortController();
-    let workerError: unknown;
-    let workerFailed = false;
     workerDone = runWorker({
       databaseUrl,
       rabbitMqUrl: amqpUrl,
@@ -94,7 +93,7 @@ export async function startStack(): Promise<E2EStack> {
         const { consumerCount } = await channel
           .checkQueue(QUEUES.JOBS)
           .catch(() => ({ consumerCount: 0 }));
-        if (consumerCount !== 1) {
+        if (consumerCount < 1) {
           throw new Error("Worker is not consuming jobs yet");
         }
       },
