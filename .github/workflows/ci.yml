@@ -55,6 +55,16 @@ jobs:
       - run: pnpm --filter @jobs/shared... build
       - run: pnpm test:coverage
 
+  e2e:
+    name: e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-node
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:e2e
+
   build:
     name: build
     runs-on: ubuntu-latest
@@ -147,7 +157,7 @@ jobs:
   ci:
     name: CI
     if: ${{ !cancelled() }}
-    needs: [lint, format, typecheck, test, build, audit, docker-discover, docker]
+    needs: [lint, format, typecheck, test, e2e, build, audit, docker-discover, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
