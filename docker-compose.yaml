@@ -35,7 +35,6 @@ services:
       retries: 15
 
   api:
-    profiles: ["app"]
     build:
       context: .
       dockerfile: apps/api/Dockerfile
@@ -62,10 +61,11 @@ services:
       retries: 12
 
   worker:
-    profiles: ["app"]
     build:
       context: .
       dockerfile: apps/worker/Dockerfile
+    deploy:
+      replicas: 3
     stop_grace_period: 70s
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
