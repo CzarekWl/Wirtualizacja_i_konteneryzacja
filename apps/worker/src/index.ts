@@ -1,5 +1,6 @@
 import process from "node:process";
 import { pathToFileURL } from "node:url";
+import { processCsvStatsJob } from "./csv-stats.js";
 import { MissingJobHandlerError, runWorker, WorkerShutdownError } from "./worker.js";
 
 export { SHARED_PACKAGE_NAME } from "@jobs/shared";
@@ -32,6 +33,7 @@ export async function main(): Promise<void> {
       databaseUrl: DATABASE_URL,
       rabbitMqUrl,
       signal: shutdown.signal,
+      handlers: { csv_stats: processCsvStatsJob },
       shutdownTimeoutMs: timeout === undefined ? undefined : Number(timeout),
     });
   } catch (error) {

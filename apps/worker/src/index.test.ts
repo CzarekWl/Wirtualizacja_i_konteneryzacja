@@ -1,6 +1,7 @@
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { processCsvStatsJob } from "./csv-stats.js";
 
 type WorkerOptions = {
   databaseUrl?: string;
@@ -141,6 +142,7 @@ describe("worker entry point", () => {
         databaseUrl: "postgresql://localhost/jobs",
         rabbitMqUrl: "amqp://broker",
         shutdownTimeoutMs: 250,
+        handlers: { csv_stats: processCsvStatsJob },
       }),
     );
     expect(workerMocks.runWorker.mock.calls[0]?.[0].signal).toBeInstanceOf(AbortSignal);

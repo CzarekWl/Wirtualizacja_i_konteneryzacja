@@ -2,17 +2,20 @@ import { declareQueues, failPendingPublishes, JobMessage, publishJob, QUEUES } f
 import { connect, type ChannelModel, type ConfirmChannel, type ConsumeMessage } from "amqplib";
 import { randomUUID } from "node:crypto";
 import { Pool } from "pg";
+import type { CsvStatsResult } from "./csv-stats.js";
 
 const MAX_JOB_ATTEMPTS = 3;
 const JOB_LEASE_DURATION_MS = 5 * 60_000;
 const JOB_LEASE_RENEWAL_INTERVAL_MS = JOB_LEASE_DURATION_MS / 3;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 30_000;
 
+type JobResult = { sum: number } | CsvStatsResult;
+
 type JobHandlers = {
   [Type in JobMessage["type"]]?: (
     job: Extract<JobMessage, { type: Type }>,
     pool: Pool,
-  ) => Promise<void | { sum: number }>;
+  ) => JobResult | Promise<void | JobResult>;
 };
 
 interface WorkerOptions {
@@ -361,7 +364,7 @@ async function consumeJob(
 
   const { attempts: attempt, owner } = lease;
   const stopRenewal = startLeaseRenewal(pool, job.jobId, owner);
-  let result: void | { sum: number } = undefined;
+  let result: void | JobResult = undefined;
   let processingError: unknown;
   let processingFailed = false;
   try {
