@@ -23,6 +23,19 @@ describe("processCsvStatsJob", () => {
     });
   });
 
+  it.each(["value", "Value", "VALUE", "vAlUe", " \tVaLuE \t"])(
+    "matches the value column for header %j",
+    (header) => {
+      expect(processCsvStatsJob(job(`label,${header},extra\na,2,9\nb,4,8`))).toEqual({
+        count: 2,
+        sum: 6,
+        min: 2,
+        max: 4,
+        avg: 3,
+      });
+    },
+  );
+
   it("handles negative decimals and scientific notation", () => {
     expect(processCsvStatsJob(job("value\n -4.5 \n+.5\n-2e0"))).toEqual({
       count: 3,
@@ -183,7 +196,10 @@ describe("processCsvStatsJob", () => {
     ["", "CSV input is empty"],
     [" \r\n\t", "CSV input is empty"],
     ["label,amount\nx,1", 'CSV header is missing the "value" column'],
+    ["label, VaLuEs \nx,1", 'CSV header is missing the "value" column'],
     ["value,value\n1,2", 'CSV header has multiple "value" columns'],
+    ["value,VALUE\n1,2", 'CSV header has multiple "value" columns'],
+    [" Value , vAlUe \n1,2", 'CSV header has multiple "value" columns'],
     ["value\n", "CSV has no data rows"],
     ["label,value\nx", "CSV row 2: expected 2 columns, got 1"],
     ["value\n1,2", "CSV row 2: expected 1 columns, got 2"],

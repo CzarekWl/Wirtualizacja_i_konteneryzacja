@@ -151,7 +151,7 @@ export function processCsvStatsJob(
   for (const row of readCsvRows(csv)) {
     rowNumber += 1;
     if (rowNumber === 1) {
-      const header = row.map((column) => column.trim());
+      const header = row.map((column) => column.trim().toLowerCase());
       columnCount = header.length;
       valueIndex = header.indexOf("value");
       if (valueIndex === -1) {
