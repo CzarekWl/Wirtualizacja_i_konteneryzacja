@@ -203,9 +203,16 @@ pnpm format:check  # check formatting without writing
 pnpm typecheck     # build and typecheck tests
 pnpm test          # Vitest
 pnpm test:coverage # Vitest with coverage
+pnpm test:e2e      # integration and end-to-end tests
 pnpm build         # build every package
 pnpm audit         # dependency audit (high severity)
 ```
+
+## Integration and end-to-end tests
+
+`pnpm test:e2e` starts real PostgreSQL and RabbitMQ containers with
+Testcontainers. It covers job lease recovery, API publisher recovery, queue
+persistence, and retry/dead-letter delivery.
 
 ## Tooling
 
@@ -217,7 +224,7 @@ Minimum 70% coverage (lines, statements, functions, branches) is enforced for so
 
 ## CI
 
-`ci.yml` runs on pull requests and pushes to `main`. It runs lint, format, typecheck, tests, build, audit, and Docker checks (hadolint, build, Trivy; skipped if no Dockerfiles exist). Set `CI` as a required check in branch protection.
+`ci.yml` runs on pull requests and pushes to `main`. It runs lint, format, typecheck, tests, integration and end-to-end tests, build, audit, and Docker checks (hadolint, build, Trivy; skipped if no Dockerfiles exist). Set `CI` as a required check in branch protection.
 
 - **CodeQL:** `.github/workflows/codeql.yml`
 - **Releases:** `.github/workflows/release.yml`
