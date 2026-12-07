@@ -17,5 +17,5 @@ minikube start -p jobs --driver=docker \
 docker port jobs 30000/tcp >/dev/null 2>&1 ||
   echo "Warning: port 3000 is not mapped; run 'pnpm k8s:down' and 'pnpm k8s:up' to recreate the profile" >&2
 
-kubectl --context jobs wait --for=condition=Ready node --all --timeout=120s
+kubectl --context jobs wait --for=condition=Ready node --all --timeout=200s
 kubectl --context jobs get nodes
