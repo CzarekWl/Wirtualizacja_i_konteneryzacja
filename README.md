@@ -8,6 +8,7 @@ Distributed job processing system (API + queue workers).
 
 - Node.js >= 24.8.0
 - pnpm >= 12.21.0
+- Kubernetes v1.37.0 (via Minikube)
 
 ## Setup
 
@@ -222,6 +223,35 @@ Host port 3000 is mapped to node port 30000 for the API Service, so stop the
 Compose stack and `pnpm dev` first (they use port 3000 too). Alternatively, use
 `kubectl port-forward svc/<api-service> 8080:3000`. Override resources with
 `MINIKUBE_CPUS` and `MINIKUBE_MEMORY`.
+
+## PostgreSQL with persistent storage
+
+Kubernetes uses the same PostgreSQL credentials as `.env`. Create the
+credentials Secret and a ConfigMap from the repository migrations, then apply
+the PostgreSQL Service, connection ConfigMap, and StatefulSet:
+
+```sh
+set -a
+. ./.env
+set +a
+kubectl create secret generic postgres-credentials \
+  --from-literal=POSTGRES_USER="$POSTGRES_USER" \
+  --from-literal=POSTGRES_DB="$POSTGRES_DB" \
+  --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl create configmap postgres-init \
+  --from-file=db/migrations \
+  --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -f k8s/postgres.yaml
+kubectl rollout status statefulset/postgres
+kubectl get statefulset,pod,service,pvc
+```
+
+The StatefulSet owns a `ReadWriteOnce` 1 GiB volume claim, retained when its pod
+is deleted and reattached to the replacement pod. The image runs the SQL files
+from `db/migrations` on first initialization of an empty volume. The headless
+Service gives the database the stable in-cluster address
+`postgres-0.postgres-headless` (in the same namespace).
 
 ## Integration and end-to-end tests
 
