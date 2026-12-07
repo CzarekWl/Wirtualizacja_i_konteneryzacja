@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { Pool, poolEnd, poolOn, publisherClose, publisherFactory } = vi.hoisted(() => ({
   poolEnd: vi.fn<() => Promise<void>>().mockResolvedValue(),
@@ -27,46 +27,39 @@ vi.mock("./rabbitmq.js", () => ({
 
 import { startServer } from "./index.js";
 
-const originalPort = process.env.PORT;
-const originalDatabaseUrl = process.env.DATABASE_URL;
-const originalRabbitMqUrl = process.env.RABBITMQ_URL;
-const originalRabbitMqUser = process.env.RABBITMQ_USER;
-const originalRabbitMqPassword = process.env.RABBITMQ_PASSWORD;
+const originalEnv = {
+  PORT: process.env.PORT,
+  DATABASE_URL: process.env.DATABASE_URL,
+  POSTGRES_HOST: process.env.POSTGRES_HOST,
+  POSTGRES_PORT: process.env.POSTGRES_PORT,
+  POSTGRES_USER: process.env.POSTGRES_USER,
+  POSTGRES_PASSWORD: process.env.POSTGRES_PASSWORD,
+  POSTGRES_DB: process.env.POSTGRES_DB,
+  RABBITMQ_URL: process.env.RABBITMQ_URL,
+  RABBITMQ_HOST: process.env.RABBITMQ_HOST,
+  RABBITMQ_PORT: process.env.RABBITMQ_PORT,
+  RABBITMQ_USER: process.env.RABBITMQ_USER,
+  RABBITMQ_PASSWORD: process.env.RABBITMQ_PASSWORD,
+};
 const originalArgv = process.argv;
 const originalExitCode = process.exitCode;
+
+beforeEach(() => {
+  for (const name of Object.keys(originalEnv)) {
+    delete process.env[name];
+  }
+});
 
 afterEach(() => {
   process.argv = originalArgv;
   process.exitCode = originalExitCode;
 
-  if (originalPort === undefined) {
-    delete process.env.PORT;
-  } else {
-    process.env.PORT = originalPort;
-  }
-
-  if (originalDatabaseUrl === undefined) {
-    delete process.env.DATABASE_URL;
-  } else {
-    process.env.DATABASE_URL = originalDatabaseUrl;
-  }
-
-  if (originalRabbitMqUrl === undefined) {
-    delete process.env.RABBITMQ_URL;
-  } else {
-    process.env.RABBITMQ_URL = originalRabbitMqUrl;
-  }
-
-  if (originalRabbitMqUser === undefined) {
-    delete process.env.RABBITMQ_USER;
-  } else {
-    process.env.RABBITMQ_USER = originalRabbitMqUser;
-  }
-
-  if (originalRabbitMqPassword === undefined) {
-    delete process.env.RABBITMQ_PASSWORD;
-  } else {
-    process.env.RABBITMQ_PASSWORD = originalRabbitMqPassword;
+  for (const [name, value] of Object.entries(originalEnv)) {
+    if (value === undefined) {
+      delete process.env[name];
+    } else {
+      process.env[name] = value;
+    }
   }
 
   vi.resetModules();
@@ -83,7 +76,7 @@ describe("API server startup", () => {
     vi.resetModules();
 
     await expect(import("./index.js")).rejects.toThrow(
-      "DATABASE_URL environment variable is required",
+      "DATABASE_URL or POSTGRES_USER, POSTGRES_PASSWORD, and POSTGRES_DB environment variables are required",
     );
     expect(Pool).not.toHaveBeenCalled();
   });
@@ -91,7 +84,9 @@ describe("API server startup", () => {
   it("fails clearly when DATABASE_URL is missing", () => {
     delete process.env.DATABASE_URL;
 
-    expect(() => startServer()).toThrow("DATABASE_URL environment variable is required");
+    expect(() => startServer()).toThrow(
+      "DATABASE_URL or POSTGRES_USER, POSTGRES_PASSWORD, and POSTGRES_DB environment variables are required",
+    );
     expect(Pool).not.toHaveBeenCalled();
   });
 
@@ -131,25 +126,83 @@ describe("API server startup", () => {
     expect(poolEnd).toHaveBeenCalledTimes(1);
   });
 
+  it("builds DATABASE_URL from PostgreSQL parts with percent-encoded credentials", async () => {
+    process.env.PORT = "0";
+    process.env.POSTGRES_HOST = "postgres";
+    process.env.POSTGRES_PORT = "6543";
+    process.env.POSTGRES_USER = "jobs user";
+    process.env.POSTGRES_PASSWORD = "p@ss/word";
+    process.env.POSTGRES_DB = "jobs";
+
+    const { server, shutdown } = startServer();
+
+    expect(Pool).toHaveBeenCalledTimes(1);
+    expect(Pool).toHaveBeenCalledWith({
+      connectionString: "postgresql://jobs%20user:p%40ss%2Fword@postgres:6543/jobs",
+      connectionTimeoutMillis: 5_000,
+    });
+
+    if (!server.listening) {
+      await new Promise<void>((resolve) => server.once("listening", resolve));
+    }
+
+    const closed = new Promise<void>((resolve) => server.once("close", resolve));
+    try {
+      shutdown();
+      await closed;
+    } finally {
+      if (server.listening) {
+        shutdown();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    }
+  });
+
   it("uses RabbitMQ URL overrides or builds a URL from available credentials", async () => {
     const cases = [
       {
         url: "amqp://override",
         user: "ignored",
         password: "ignored",
+        host: undefined,
+        port: undefined,
         expected: "amqp://override",
       },
       {
         url: undefined,
         user: "jobs user",
         password: "p@ss",
+        host: undefined,
+        port: undefined,
         expected: "amqp://jobs%20user:p%40ss@localhost:5672",
       },
-      { url: undefined, user: undefined, password: "p@ss", expected: undefined },
-      { url: undefined, user: "jobs", password: undefined, expected: undefined },
+      {
+        url: undefined,
+        user: "jobs user",
+        password: "p@ss",
+        host: "rabbitmq",
+        port: "5673",
+        expected: "amqp://jobs%20user:p%40ss@rabbitmq:5673",
+      },
+      {
+        url: undefined,
+        user: undefined,
+        password: "p@ss",
+        host: undefined,
+        port: undefined,
+        expected: undefined,
+      },
+      {
+        url: undefined,
+        user: "jobs",
+        password: undefined,
+        host: undefined,
+        port: undefined,
+        expected: undefined,
+      },
     ];
 
-    for (const { url, user, password, expected } of cases) {
+    for (const { url, user, password, host, port, expected } of cases) {
       process.env.PORT = "0";
       process.env.DATABASE_URL = "postgresql://jobs:jobs@127.0.0.1:5432/jobs";
       if (url === undefined) {
@@ -166,6 +219,16 @@ describe("API server startup", () => {
         delete process.env.RABBITMQ_PASSWORD;
       } else {
         process.env.RABBITMQ_PASSWORD = password;
+      }
+      if (host === undefined) {
+        delete process.env.RABBITMQ_HOST;
+      } else {
+        process.env.RABBITMQ_HOST = host;
+      }
+      if (port === undefined) {
+        delete process.env.RABBITMQ_PORT;
+      } else {
+        process.env.RABBITMQ_PORT = port;
       }
 
       publisherFactory.mockClear();

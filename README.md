@@ -80,8 +80,11 @@ using this profile.
 
 ## Worker delivery behavior
 
-The worker requires `DATABASE_URL` and either `RABBITMQ_URL` or the local
-`RABBITMQ_USER` and `RABBITMQ_PASSWORD` credentials. It verifies PostgreSQL
+The worker requires `DATABASE_URL` or `POSTGRES_USER`, `POSTGRES_PASSWORD`, and
+`POSTGRES_DB`; it also requires `RABBITMQ_URL` or `RABBITMQ_USER` and
+`RABBITMQ_PASSWORD`. `POSTGRES_HOST`, `POSTGRES_PORT`, `RABBITMQ_HOST`, and
+`RABBITMQ_PORT` override the localhost defaults, and credentials are
+percent-encoded when the URLs are built. It verifies PostgreSQL
 connectivity, declares the shared queues, and consumes `jobs` one message at a time.
 
 - Malformed JSON or messages that fail the `JobMessage` schema are rejected with
@@ -210,18 +213,32 @@ pnpm audit         # dependency audit (high severity)
 
 ## Kubernetes (minikube)
 
-Prerequisites: `minikube`, `kubectl` and a running Docker daemon.
+Requires `minikube`, `kubectl`, and Docker.
 
 ```sh
-pnpm k8s:up               # start minikube profile "jobs" (kubectl context "jobs")
-minikube -p jobs image load <image>   # load a local image into the cluster
-pnpm k8s:down             # remove the environment (minikube delete -p jobs)
+pnpm k8s:up      # start minikube; apply config + secrets
+pnpm k8s:secrets # refresh config + secrets after .env changes
+pnpm k8s:down    # delete the environment
 ```
 
-Host port 3000 is mapped to node port 30000 for the API Service, so stop the
-Compose stack and `pnpm dev` first (they use port 3000 too). Alternatively, use
-`kubectl port-forward svc/<api-service> 8080:3000`. Override resources with
+Host port 3000 maps to node port 30000, so stop Compose and `pnpm dev` first or
+use `kubectl port-forward svc/<api-service> 8080:3000`. Override resources with
 `MINIKUBE_CPUS` and `MINIKUBE_MEMORY`.
+
+### Config and secrets
+
+Hosts and ports are in `k8s/configmap.yaml`. \
+Credentials: come from `.env` in the
+`jobs-secrets` Secret. \
+`pnpm k8s:up` applies both.
+
+`k8s/worker-example.yaml` shows the injection with `configMapKeyRef` for the
+endpoints and `secretKeyRef` for the credentials. The worker builds
+`DATABASE_URL` and `RABBITMQ_URL` from these values and percent-encodes the
+credentials. Apply it with `kubectl --context jobs apply -f k8s/worker-example.yaml`.
+
+> [!NOTE]
+> A Kubernetes Secret is only base64-encoded, not encrypted. This setup is for local minikube.
 
 ## Integration and end-to-end tests
 

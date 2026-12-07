@@ -28,7 +28,14 @@ import { main, SERVICE_NAME, SHARED_PACKAGE_NAME } from "./index.js";
 
 const originalEnv = {
   DATABASE_URL: process.env.DATABASE_URL,
+  POSTGRES_HOST: process.env.POSTGRES_HOST,
+  POSTGRES_PORT: process.env.POSTGRES_PORT,
+  POSTGRES_USER: process.env.POSTGRES_USER,
+  POSTGRES_PASSWORD: process.env.POSTGRES_PASSWORD,
+  POSTGRES_DB: process.env.POSTGRES_DB,
   RABBITMQ_URL: process.env.RABBITMQ_URL,
+  RABBITMQ_HOST: process.env.RABBITMQ_HOST,
+  RABBITMQ_PORT: process.env.RABBITMQ_PORT,
   RABBITMQ_USER: process.env.RABBITMQ_USER,
   RABBITMQ_PASSWORD: process.env.RABBITMQ_PASSWORD,
   WORKER_SHUTDOWN_TIMEOUT_MS: process.env.WORKER_SHUTDOWN_TIMEOUT_MS,
@@ -41,7 +48,14 @@ beforeEach(() => {
   vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
   process.exitCode = undefined;
   delete process.env.DATABASE_URL;
+  delete process.env.POSTGRES_HOST;
+  delete process.env.POSTGRES_PORT;
+  delete process.env.POSTGRES_USER;
+  delete process.env.POSTGRES_PASSWORD;
+  delete process.env.POSTGRES_DB;
   delete process.env.RABBITMQ_URL;
+  delete process.env.RABBITMQ_HOST;
+  delete process.env.RABBITMQ_PORT;
   delete process.env.RABBITMQ_USER;
   delete process.env.RABBITMQ_PASSWORD;
   delete process.env.WORKER_SHUTDOWN_TIMEOUT_MS;
@@ -124,7 +138,7 @@ describe("worker entry point", () => {
 
     expect(process.exitCode).toBe(1);
     expect(console.error).toHaveBeenCalledExactlyOnceWith(
-      "Set DATABASE_URL and either RABBITMQ_URL or RABBITMQ_USER and RABBITMQ_PASSWORD",
+      "Set DATABASE_URL or POSTGRES_USER, POSTGRES_PASSWORD, and POSTGRES_DB; set RABBITMQ_URL or RABBITMQ_USER and RABBITMQ_PASSWORD",
     );
     expect(workerMocks.runWorker).not.toHaveBeenCalled();
   });
@@ -149,17 +163,38 @@ describe("worker entry point", () => {
     expect(process.exitCode).not.toBe(1);
   });
 
-  it("builds and percent-encodes a RabbitMQ URL from credentials", async () => {
-    process.env.DATABASE_URL = "postgresql://localhost/jobs";
-    process.env.RABBITMQ_USER = "jobs user";
-    process.env.RABBITMQ_PASSWORD = "p@ss";
+  it("builds and percent-encodes a PostgreSQL URL from parts", async () => {
+    process.env.POSTGRES_HOST = "postgres";
+    process.env.POSTGRES_PORT = "5432";
+    process.env.POSTGRES_USER = "jobs user";
+    process.env.POSTGRES_PASSWORD = "p@ss/word";
+    process.env.POSTGRES_DB = "jobs";
+    process.env.RABBITMQ_URL = "amqp://broker";
     workerMocks.runWorker.mockResolvedValue(undefined);
 
     await main();
 
     expect(workerMocks.runWorker).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
-        rabbitMqUrl: "amqp://jobs%20user:p%40ss@localhost:5672",
+        databaseUrl: "postgresql://jobs%20user:p%40ss%2Fword@postgres:5432/jobs",
+        rabbitMqUrl: "amqp://broker",
+      }),
+    );
+  });
+
+  it("builds and percent-encodes a RabbitMQ URL from credentials", async () => {
+    process.env.DATABASE_URL = "postgresql://localhost/jobs";
+    process.env.RABBITMQ_USER = "jobs user";
+    process.env.RABBITMQ_PASSWORD = "p@ss";
+    process.env.RABBITMQ_HOST = "rabbitmq";
+    process.env.RABBITMQ_PORT = "5673";
+    workerMocks.runWorker.mockResolvedValue(undefined);
+
+    await main();
+
+    expect(workerMocks.runWorker).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        rabbitMqUrl: "amqp://jobs%20user:p%40ss@rabbitmq:5673",
         shutdownTimeoutMs: undefined,
       }),
     );

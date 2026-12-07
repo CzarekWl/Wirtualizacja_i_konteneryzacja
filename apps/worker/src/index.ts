@@ -1,5 +1,6 @@
 import process from "node:process";
 import { pathToFileURL } from "node:url";
+import { buildDatabaseUrl, buildRabbitMqUrl } from "@jobs/shared";
 import { processCsvStatsJob } from "./csv-stats.js";
 import { MissingJobHandlerError, runWorker, WorkerShutdownError } from "./worker.js";
 
@@ -8,16 +9,27 @@ export { SHARED_PACKAGE_NAME } from "@jobs/shared";
 export const SERVICE_NAME = "@jobs/worker";
 
 export async function main(): Promise<void> {
-  const { DATABASE_URL, RABBITMQ_URL, RABBITMQ_USER, RABBITMQ_PASSWORD } = process.env;
+  const databaseUrl =
+    process.env.DATABASE_URL ||
+    buildDatabaseUrl({
+      host: process.env.POSTGRES_HOST,
+      port: process.env.POSTGRES_PORT,
+      user: process.env.POSTGRES_USER,
+      password: process.env.POSTGRES_PASSWORD,
+      database: process.env.POSTGRES_DB,
+    });
   const rabbitMqUrl =
-    RABBITMQ_URL ??
-    (RABBITMQ_USER && RABBITMQ_PASSWORD
-      ? `amqp://${encodeURIComponent(RABBITMQ_USER)}:${encodeURIComponent(RABBITMQ_PASSWORD)}@localhost:5672`
-      : undefined);
+    process.env.RABBITMQ_URL ||
+    buildRabbitMqUrl({
+      host: process.env.RABBITMQ_HOST,
+      port: process.env.RABBITMQ_PORT,
+      user: process.env.RABBITMQ_USER,
+      password: process.env.RABBITMQ_PASSWORD,
+    });
 
-  if (!DATABASE_URL || !rabbitMqUrl) {
+  if (!databaseUrl || !rabbitMqUrl) {
     console.error(
-      "Set DATABASE_URL and either RABBITMQ_URL or RABBITMQ_USER and RABBITMQ_PASSWORD",
+      "Set DATABASE_URL or POSTGRES_USER, POSTGRES_PASSWORD, and POSTGRES_DB; set RABBITMQ_URL or RABBITMQ_USER and RABBITMQ_PASSWORD",
     );
     process.exitCode = 1;
     return;
@@ -30,7 +42,7 @@ export async function main(): Promise<void> {
   try {
     const timeout = process.env.WORKER_SHUTDOWN_TIMEOUT_MS;
     await runWorker({
-      databaseUrl: DATABASE_URL,
+      databaseUrl,
       rabbitMqUrl,
       signal: shutdown.signal,
       handlers: { csv_stats: processCsvStatsJob },
