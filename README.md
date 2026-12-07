@@ -208,6 +208,21 @@ pnpm build         # build every package
 pnpm audit         # dependency audit (high severity)
 ```
 
+## Kubernetes (minikube)
+
+Prerequisites: `minikube`, `kubectl` and a running Docker daemon.
+
+```sh
+pnpm k8s:up               # start minikube profile "jobs" (kubectl context "jobs")
+minikube -p jobs image load <image>   # load a local image into the cluster
+pnpm k8s:down             # remove the environment (minikube delete -p jobs)
+```
+
+Host port 3000 is mapped to node port 30000 for the API Service, so stop the
+Compose stack and `pnpm dev` first (they use port 3000 too). Alternatively, use
+`kubectl port-forward svc/<api-service> 8080:3000`. Override resources with
+`MINIKUBE_CPUS` and `MINIKUBE_MEMORY`.
+
 ## Integration and end-to-end tests
 
 `pnpm test:e2e` starts real PostgreSQL and RabbitMQ containers with
