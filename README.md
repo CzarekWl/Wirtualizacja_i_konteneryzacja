@@ -224,7 +224,7 @@ Compose stack and `pnpm dev` first (they use port 3000 too). Alternatively, use
 `kubectl port-forward svc/<api-service> 8080:3000`. Override resources with
 `MINIKUBE_CPUS` and `MINIKUBE_MEMORY`.
 
-## PostgreSQL with persistent storage
+### PostgreSQL with persistent storage
 
 Kubernetes uses the same PostgreSQL credentials as `.env`. Create the
 credentials Secret and a ConfigMap from the repository migrations, then apply
