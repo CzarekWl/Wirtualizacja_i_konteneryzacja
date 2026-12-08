@@ -17,8 +17,8 @@ kind: ConfigMap
 metadata:
   name: postgres-connection
 data:
-  DATABASE_HOST: postgres-0.postgres-headless
-  DATABASE_PORT: "5432"
+  POSTGRES_HOST: postgres-0.postgres-headless
+  POSTGRES_PORT: "5432"
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -60,36 +60,37 @@ spec:
                   key: POSTGRES_PASSWORD
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 1000m
+              memory: 512Mi
           startupProbe:
             exec:
               command:
-                - pg_isready
-                - -U
-                - "$(POSTGRES_USER)"
-                - -d
-                - "$(POSTGRES_DB)"
+                - sh
+                - -c
+                - 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 30
           readinessProbe:
             exec:
               command:
-                - pg_isready
-                - -U
-                - "$(POSTGRES_USER)"
-                - -d
-                - "$(POSTGRES_DB)"
+                - sh
+                - -c
+                - 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 6
           livenessProbe:
             exec:
               command:
-                - pg_isready
-                - -U
-                - "$(POSTGRES_USER)"
-                - -d
-                - "$(POSTGRES_DB)"
+                - sh
+                - -c
+                - 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 6
