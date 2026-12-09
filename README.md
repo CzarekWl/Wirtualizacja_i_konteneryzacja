@@ -256,6 +256,7 @@ from `db/migrations` on first initialization of an empty volume. The headless
 Service gives the database the stable in-cluster address
 `postgres-0.postgres-headless` (in the same namespace); the regular `postgres`
 Service provides the `postgres:5432` address for clients in the cluster.
+
 ### Config and secrets
 
 Hosts and ports are in `k8s/configmap.yaml`. \
