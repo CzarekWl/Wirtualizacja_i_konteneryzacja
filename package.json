@@ -21,8 +21,9 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:e2e": "pnpm --filter @jobs/shared build && vitest run --config vitest.e2e.config.ts",
-    "k8s:up": "bash scripts/minikube-up.sh",
+    "k8s:up": "bash scripts/minikube-up.sh && bash scripts/k8s-secrets.sh",
     "k8s:down": "minikube delete -p jobs",
+    "k8s:secrets": "bash scripts/k8s-secrets.sh",
     "audit:ci": "pnpm audit --audit-level=high --ignore-registry-errors"
   },
   "devDependencies": {

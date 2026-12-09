@@ -1,0 +1,86 @@
+# Minimal Deployment that shows how config and secrets are injected.
+# The real worker Deployment comes in a later task.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker-example
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: worker-example
+  template:
+    metadata:
+      labels:
+        app: worker-example
+    spec:
+      automountServiceAccountToken: false
+      # The worker drains for up to 30 s and then closes connections for 30 s; matches Compose.
+      terminationGracePeriodSeconds: 70
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: jobs-worker:local # load with: minikube -p jobs image load jobs-worker:local
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          # The worker builds DATABASE_URL and RABBITMQ_URL from these values.
+          env:
+            - name: POSTGRES_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: jobs-config
+                  key: POSTGRES_HOST
+            - name: POSTGRES_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: jobs-config
+                  key: POSTGRES_PORT
+            - name: RABBITMQ_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: jobs-config
+                  key: RABBITMQ_HOST
+            - name: RABBITMQ_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: jobs-config
+                  key: RABBITMQ_PORT
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: jobs-secrets
+                  key: POSTGRES_USER
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: jobs-secrets
+                  key: POSTGRES_DB
+            - name: RABBITMQ_USER
+              valueFrom:
+                secretKeyRef:
+                  name: jobs-secrets
+                  key: RABBITMQ_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: jobs-secrets
+                  key: POSTGRES_PASSWORD
+            - name: RABBITMQ_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: jobs-secrets
+                  key: RABBITMQ_PASSWORD
