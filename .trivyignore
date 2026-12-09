@@ -5,3 +5,10 @@
 # Remove this ignore after the distroless base is rebuilt with the fix.
 CVE-2026-107494 exp:2026-12-18
 CVE-2026-124709 exp:2026-12-18
+
+# The distroless Debian 13 base ships libc6 2.41-12+deb13u5. Debian fixed this
+# setuid privilege-escalation issue in 2.41-12+deb13u6 (DSA-6693-1), but the
+# distroless image has not been rebuilt yet. The images contain no setuid or
+# setgid files and run as nonroot (UID 65532), so the escalation precondition is
+# absent. Remove this ignore after the distroless base is rebuilt with the fix.
+CVE-2026-136270 exp:2027-01-08
