@@ -226,19 +226,20 @@ Compose stack and `pnpm dev` first (they use port 3000 too). Alternatively, use
 
 ### PostgreSQL with persistent storage
 
-Kubernetes uses the same PostgreSQL credentials as `.env`. Create the
-credentials Secret and a ConfigMap from the repository migrations, then apply
-the PostgreSQL Service, connection ConfigMap, and StatefulSet:
+Start the Minikube profile:
 
 ```sh
-set -a
-. ./.env
-set +a
-kubectl create secret generic postgres-credentials \
-  --from-literal=POSTGRES_USER="$POSTGRES_USER" \
-  --from-literal=POSTGRES_DB="$POSTGRES_DB" \
-  --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \
-  --dry-run=client -o yaml | kubectl apply -f -
+pnpm k8s:up
+```
+
+`pnpm k8s:up` starts the `jobs` profile, waits for its node, and creates
+`jobs-config` and `jobs-secrets`. The PostgreSQL manifest reads its credentials
+from `jobs-secrets`; do not create a separate `postgres-credentials` Secret.
+
+Create a ConfigMap from the repository migrations, then apply the PostgreSQL
+Service and StatefulSet:
+
+```sh
 kubectl create configmap postgres-init \
   --from-file=db/migrations \
   --dry-run=client -o yaml | kubectl apply -f -
@@ -251,7 +252,8 @@ The StatefulSet owns a `ReadWriteOnce` 1 GiB volume claim, retained when its pod
 is deleted and reattached to the replacement pod. The image runs the SQL files
 from `db/migrations` on first initialization of an empty volume. The headless
 Service gives the database the stable in-cluster address
-`postgres-0.postgres-headless` (in the same namespace).
+`postgres-0.postgres-headless` (in the same namespace); the regular `postgres`
+Service provides the `postgres:5432` address for clients in the cluster.
 
 ## Integration and end-to-end tests
 

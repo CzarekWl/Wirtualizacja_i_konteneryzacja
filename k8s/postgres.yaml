@@ -13,12 +13,18 @@ spec:
       protocol: TCP
 ---
 apiVersion: v1
-kind: ConfigMap
+kind: Service
 metadata:
-  name: postgres-connection
-data:
-  POSTGRES_HOST: postgres-0.postgres-headless
-  POSTGRES_PORT: "5432"
+  name: postgres
+spec:
+  type: ClusterIP
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+      protocol: TCP
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -46,17 +52,17 @@ spec:
             - name: POSTGRES_USER
               valueFrom:
                 secretKeyRef:
-                  name: postgres-credentials
+                  name: jobs-secrets
                   key: POSTGRES_USER
             - name: POSTGRES_DB
               valueFrom:
                 secretKeyRef:
-                  name: postgres-credentials
+                  name: jobs-secrets
                   key: POSTGRES_DB
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: postgres-credentials
+                  name: jobs-secrets
                   key: POSTGRES_PASSWORD
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
