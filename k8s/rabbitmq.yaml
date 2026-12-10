@@ -80,8 +80,8 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 30
           readinessProbe:
-            exec:
-              command: [rabbitmq-diagnostics, -q, check_port_connectivity]
+            tcpSocket:
+              port: amqp
             periodSeconds: 10
             timeoutSeconds: 5
           livenessProbe:
