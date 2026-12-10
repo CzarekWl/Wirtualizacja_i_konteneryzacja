@@ -264,10 +264,9 @@ Credentials: come from `.env` in the
 `jobs-secrets` Secret. \
 `pnpm k8s:up` applies both.
 
-`k8s/worker-example.yaml` shows the injection with `configMapKeyRef` for the
-endpoints and `secretKeyRef` for the credentials. The worker builds
-`DATABASE_URL` and `RABBITMQ_URL` from these values and percent-encodes the
-credentials. Apply it with `kubectl --context jobs apply -f k8s/worker-example.yaml`.
+`k8s/worker.yaml` and `k8s/api.yaml` inject endpoints with `configMapKeyRef`
+and credentials with `secretKeyRef`. Both services build `DATABASE_URL` and
+`RABBITMQ_URL` from these values and percent-encode the credentials.
 
 ### Deploy the API
 
@@ -281,6 +280,21 @@ minikube -p jobs image load jobs-api:local
 kubectl --context jobs apply -f k8s/api.yaml
 kubectl --context jobs rollout status deployment/api
 kubectl --context jobs port-forward service/api 8080:3000
+```
+
+### Deploy the worker
+
+Build the distroless worker image and load it into the `jobs` Minikube profile.
+Ensure the `postgres` and `rabbitmq` Services, `jobs-config` ConfigMap, and
+`jobs-secrets` Secret are available before applying the worker Deployment (3
+replicas):
+
+```sh
+docker build -f apps/worker/Dockerfile -t jobs-worker:local .
+minikube -p jobs image load jobs-worker:local
+kubectl --context jobs apply -f k8s/worker.yaml
+kubectl --context jobs rollout status deployment/worker
+kubectl --context jobs get pods -l app=worker
 ```
 
 > [!NOTE]
