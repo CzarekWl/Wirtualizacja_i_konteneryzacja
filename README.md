@@ -257,6 +257,37 @@ Service gives the database the stable in-cluster address
 `postgres-0.postgres-headless` (in the same namespace); the regular `postgres`
 Service provides the `postgres:5432` address for clients in the cluster.
 
+### RabbitMQ with persistent storage
+
+From the repository root, initialize the `jobs` Minikube profile and deploy RabbitMQ:
+
+```sh
+pnpm k8s:up
+kubectl --context jobs apply -f k8s/rabbitmq.yaml
+kubectl --context jobs rollout status statefulset/rabbitmq --timeout=6m
+kubectl --context jobs get pvc rabbitmq-data-rabbitmq-0
+```
+
+The `rabbitmq` ClusterIP Service provides `rabbitmq:5672` to API and worker pods
+in the same namespace, matching `jobs-config`. The StatefulSet uses the
+`rabbitmq-headless` Service for pod DNS and keeps the broker name
+`rabbit@rabbitmq-0` across pod replacements. It reattaches the 1 GiB
+`ReadWriteOnce` claim at `/var/lib/rabbitmq`. The claim uses the default
+StorageClass. This deployment runs a single broker.
+
+The broker initializes its user from `RABBITMQ_USER` and `RABBITMQ_PASSWORD` in
+`jobs-secrets`. Once the volume is initialized, changing the Secret alone does
+not rotate the stored broker credentials.
+
+Forward the management port to localhost:
+
+```sh
+kubectl --context jobs port-forward svc/rabbitmq 15672:15672
+```
+
+Open `http://127.0.0.1:15672` and sign in using the RabbitMQ credentials from
+`.env`. After a pod replacement, start the port-forward again.
+
 ### Config and secrets
 
 Hosts and ports are in `k8s/configmap.yaml`. \
