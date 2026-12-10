@@ -222,9 +222,9 @@ pnpm k8s:secrets # refresh config + secrets after .env changes
 pnpm k8s:down    # delete the environment
 ```
 
-Host port 3000 maps to node port 30000, so stop Compose and `pnpm dev` first or
-use `kubectl port-forward svc/<api-service> 8080:3000`. Override resources with
-`MINIKUBE_CPUS` and `MINIKUBE_MEMORY`.
+The API uses a ClusterIP Service. Use `kubectl --context jobs port-forward
+service/api 8080:3000` to access it from the host. Override Minikube resources
+with `MINIKUBE_CPUS` and `MINIKUBE_MEMORY`.
 
 ### PostgreSQL with persistent storage
 
@@ -299,6 +299,20 @@ Credentials: come from `.env` in the
 endpoints and `secretKeyRef` for the credentials. The worker builds
 `DATABASE_URL` and `RABBITMQ_URL` from these values and percent-encodes the
 credentials. Apply it with `kubectl --context jobs apply -f k8s/worker-example.yaml`.
+
+### Deploy the API
+
+Build the existing distroless API image and load it into the `jobs` Minikube
+profile. Ensure the `postgres` and `rabbitmq` Services, `jobs-config`
+ConfigMap, and `jobs-secrets` Secret are available before applying the API:
+
+```sh
+docker build -f apps/api/Dockerfile -t jobs-api:local .
+minikube -p jobs image load jobs-api:local
+kubectl --context jobs apply -f k8s/api.yaml
+kubectl --context jobs rollout status deployment/api
+kubectl --context jobs port-forward service/api 8080:3000
+```
 
 > [!NOTE]
 > A Kubernetes Secret is only base64-encoded, not encrypted. This setup is for local minikube.
