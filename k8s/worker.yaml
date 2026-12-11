@@ -1,18 +1,16 @@
-# Minimal Deployment that shows how config and secrets are injected.
-# The real worker Deployment comes in a later task.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: worker-example
+  name: worker
 spec:
-  replicas: 1
+  replicas: 3
   selector:
     matchLabels:
-      app: worker-example
+      app: worker
   template:
     metadata:
       labels:
-        app: worker-example
+        app: worker
     spec:
       automountServiceAccountToken: false
       # The worker drains for up to 30 s and then closes connections for 30 s; matches Compose.
@@ -24,7 +22,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: worker
-          image: jobs-worker:local # load with: minikube -p jobs image load jobs-worker:local
+          image: jobs-worker:local
           imagePullPolicy: Never
           securityContext:
             allowPrivilegeEscalation: false
@@ -69,16 +67,16 @@ spec:
                 secretKeyRef:
                   name: jobs-secrets
                   key: POSTGRES_DB
-            - name: RABBITMQ_USER
-              valueFrom:
-                secretKeyRef:
-                  name: jobs-secrets
-                  key: RABBITMQ_USER
             - name: POSTGRES_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: jobs-secrets
                   key: POSTGRES_PASSWORD
+            - name: RABBITMQ_USER
+              valueFrom:
+                secretKeyRef:
+                  name: jobs-secrets
+                  key: RABBITMQ_USER
             - name: RABBITMQ_PASSWORD
               valueFrom:
                 secretKeyRef:
