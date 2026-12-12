@@ -3,3 +3,5 @@ coverage
 node_modules
 pnpm-lock.yaml
 *.tsbuildinfo
+# Helm Go templates are not valid standalone YAML; validate them with Helm.
+helm/jobs/templates/
