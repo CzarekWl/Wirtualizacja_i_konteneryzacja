@@ -331,6 +331,13 @@ kubectl --context jobs get pods -l app=worker
 > [!NOTE]
 > A Kubernetes Secret is only base64-encoded, not encrypted. This setup is for local minikube.
 
+### Helm chart
+
+The chart in `helm/jobs` packages the application and its Kubernetes
+dependencies. See the [Helm chart README](./helm/jobs/README.md) for local
+Minikube image preparation, Secret generation, installation, validation, and
+cleanup instructions.
+
 ## Integration and end-to-end tests
 
 `pnpm test:e2e` starts real PostgreSQL and RabbitMQ containers with
