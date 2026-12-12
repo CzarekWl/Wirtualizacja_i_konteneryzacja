@@ -49,6 +49,13 @@ spec:
       containers:
         - name: rabbitmq
           image: rabbitmq:3.13-management-alpine
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
           ports:
             - name: amqp
               containerPort: 5672
