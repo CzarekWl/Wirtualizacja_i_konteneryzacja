@@ -1,0 +1,74 @@
+api:
+  replicaCount: 1
+  containerPort: 3000
+  image:
+    repository: jobs-api
+    tag: local
+    pullPolicy: Never
+  service:
+    type: ClusterIP
+    port: 3000
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+
+worker:
+  replicaCount: 3
+  image:
+    repository: jobs-worker
+    tag: local
+    pullPolicy: Never
+  terminationGracePeriodSeconds: 70
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+
+postgres:
+  image:
+    repository: postgres
+    tag: 16-alpine
+    pullPolicy: IfNotPresent
+  service:
+    port: 5432
+  storage:
+    size: 1Gi
+    accessMode: ReadWriteOnce
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+
+rabbitmq:
+  image:
+    repository: rabbitmq
+    tag: 3.13-management-alpine
+    pullPolicy: IfNotPresent
+  service:
+    amqpPort: 5672
+    managementPort: 15672
+  storage:
+    size: 1Gi
+    accessMode: ReadWriteOnce
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 1Gi
+
+config:
+  postgresHost: postgres
+  rabbitmqHost: rabbitmq
+
+secrets:
+  existingSecret: jobs-secrets

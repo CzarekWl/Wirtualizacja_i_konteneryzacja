@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: jobs-config
+  labels:
+    {{- include "jobs.labels" . | nindent 4 }}
+data:
+  POSTGRES_HOST: {{ .Values.config.postgresHost | quote }}
+  POSTGRES_PORT: {{ .Values.postgres.service.port | quote }}
+  RABBITMQ_HOST: {{ .Values.config.rabbitmqHost | quote }}
+  RABBITMQ_PORT: {{ .Values.rabbitmq.service.amqpPort | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  labels:
+    {{- include "jobs.labels" . | nindent 4 }}
+data:
+  {{- range $path, $_ := .Files.Glob "files/migrations/*.sql" }}
+  {{ base $path }}: |
+{{ $.Files.Get $path | nindent 4 }}
+  {{- end }}
