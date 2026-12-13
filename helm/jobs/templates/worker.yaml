@@ -11,6 +11,8 @@ spec:
       {{- include "jobs.selectorLabels" (dict "component" "worker") | nindent 6 }}
   template:
     metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
       labels:
         {{- include "jobs.selectorLabels" (dict "component" "worker") | nindent 8 }}
         {{- include "jobs.labels" . | nindent 8 }}

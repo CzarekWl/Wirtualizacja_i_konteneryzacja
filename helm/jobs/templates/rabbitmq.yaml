@@ -42,7 +42,7 @@ metadata:
     {{- include "jobs.labels" . | nindent 4 }}
 spec:
   serviceName: rabbitmq-headless
-  replicas: {{ .Values.rabbitmq.replicaCount }}
+  replicas: 1
   selector:
     matchLabels:
       {{- include "jobs.selectorLabels" (dict "component" "rabbitmq") | nindent 6 }}

@@ -38,7 +38,7 @@ metadata:
     {{- include "jobs.labels" . | nindent 4 }}
 spec:
   serviceName: postgres-headless
-  replicas: {{ .Values.postgres.replicaCount }}
+  replicas: 1
   selector:
     matchLabels:
       {{- include "jobs.selectorLabels" (dict "component" "postgres") | nindent 6 }}
