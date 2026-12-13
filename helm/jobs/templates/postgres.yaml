@@ -27,7 +27,7 @@ spec:
   ports:
     - name: postgres
       port: {{ .Values.postgres.service.port }}
-      targetPort: {{ .Values.postgres.service.port }}
+      targetPort: postgres
       protocol: TCP
 ---
 apiVersion: apps/v1
@@ -54,7 +54,7 @@ spec:
           imagePullPolicy: {{ .Values.postgres.image.pullPolicy }}
           ports:
             - name: postgres
-              containerPort: {{ .Values.postgres.service.port }}
+              containerPort: 5432
               protocol: TCP
           env:
             - name: POSTGRES_USER

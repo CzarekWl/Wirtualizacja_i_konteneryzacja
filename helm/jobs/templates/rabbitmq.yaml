@@ -61,10 +61,10 @@ spec:
             {{- toYaml .Values.rabbitmq.resources | nindent 12 }}
           ports:
             - name: amqp
-              containerPort: {{ .Values.rabbitmq.service.amqpPort }}
+              containerPort: 5672
               protocol: TCP
             - name: management
-              containerPort: {{ .Values.rabbitmq.service.managementPort }}
+              containerPort: 15672
               protocol: TCP
           env:
             - name: POD_NAME

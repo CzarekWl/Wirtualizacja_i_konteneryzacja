@@ -37,6 +37,12 @@ The default images, pull policies, and replica counts are in `values.yaml`.
 Override them with a values file or `--set` when needed. The chart preserves
 the in-cluster service names `postgres` and `rabbitmq`.
 
+The API listens on `api.containerPort` (default `3000`), independently of
+`api.service.port`. PostgreSQL and RabbitMQ retain their default listener ports
+(`5432`, `5672`, and management `15672`); their Kubernetes Service ports are
+configured separately. The API and worker connection ports in `jobs-config`
+are derived from the PostgreSQL and RabbitMQ Service ports.
+
 Clean up the test installation with:
 
 ```sh
