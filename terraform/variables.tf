@@ -5,6 +5,6 @@ variable "kubeconfig_path" {
 }
 
 variable "kube_context" {
-  description = "Kubeconfig context to use. Required, so apply never silently targets whichever cluster is current (e.g. \"jobs\" for minikube)."
+  description = "Kubeconfig context to use. Required, so apply never silently targets whichever cluster is current. Use jobs for minikube."
   type        = string
 }
