@@ -78,3 +78,11 @@ dist
 #Docker Secrets
 secrets/
 .env.*.local
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfvars
+*.tfvars.json
