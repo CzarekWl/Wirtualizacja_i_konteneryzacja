@@ -63,10 +63,11 @@ const db = new Client({
 const numbers = Array.from(randomBytes(16));
 const request = JobRequest.parse({ type: "sum", payload: { numbers } });
 const sum = numbers.reduce((a, b) => a + b, 0);
-const count = 10;
+const count = 50;
 const filter = "type = 'sum' AND payload = $1::jsonb";
 console.info("Test payload:", JSON.stringify(request.payload));
 let verified = false;
+let failure: unknown;
 await db.connect();
 try {
   for (let i = 0; i < count; i++) {
@@ -92,23 +93,44 @@ try {
       `SELECT id FROM jobs WHERE ${filter} AND status = 'completed' AND attempts = 1 AND result = $2::jsonb`,
       [request.payload, { sum }],
     );
-    assert.equal(completed.rowCount, count, "Expected ten correct first-attempt results");
+    if (completed.rowCount !== count) continue;
     ips.forEach((ip, index) => console.info(ip, "jobs acknowledged:", deltas[index]));
-    console.info("All ten jobs completed with sum", sum);
+    console.info(`All ${count} jobs completed with sum`, sum);
     verified = true;
     break;
   }
-  assert(verified, "Timed out waiting for ten acknowledgements across all five workers");
-} finally {
-  try {
-    const deleted = await db.query(
-      `DELETE FROM jobs WHERE ${filter} AND status IN ('completed','failed')`,
-      [request.payload],
-    );
-    console.info("Removed terminal test rows:", deleted.rowCount);
-    const remaining = await db.query(`SELECT id FROM jobs WHERE ${filter}`, [request.payload]);
-    assert.equal(remaining.rowCount, 0, "Unfinished test rows remain; inspect the printed payload");
-  } finally {
-    await db.end();
+  assert(verified, `Timed out waiting for ${count} acknowledgements across all five workers`);
+} catch (error) {
+  failure = error;
+}
+
+try {
+  const deleted = await db.query(
+    `DELETE FROM jobs WHERE ${filter} AND status IN ('completed','failed')`,
+    [request.payload],
+  );
+  console.info("Removed terminal test rows:", deleted.rowCount);
+
+  const remaining = await db.query(`SELECT id FROM jobs WHERE ${filter}`, [request.payload]);
+  assert.equal(remaining.rowCount, 0, "Unfinished test rows remain; inspect the printed payload");
+} catch (error) {
+  if (failure === undefined) {
+    failure = error;
+  } else {
+    console.error("Cleanup failed:", error);
   }
+}
+
+try {
+  await db.end();
+} catch (error) {
+  if (failure === undefined) {
+    failure = error;
+  } else {
+    console.error("Database close failed:", error);
+  }
+}
+
+if (failure !== undefined) {
+  throw failure;
 }
