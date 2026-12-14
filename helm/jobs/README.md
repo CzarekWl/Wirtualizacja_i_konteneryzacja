@@ -49,3 +49,66 @@ Clean up the test installation with:
 helm uninstall jobs -n jobs-helm-test
 kubectl --context jobs delete namespace jobs-helm-test
 ```
+
+## Verify worker scaling (K8S-8)
+
+Use an isolated, idle Minikube installation from the steps above. Run from
+the repository root with Bash, the same Helm version used for installation,
+and the default chart settings. Keep other producers stopped. The check uses
+the API container's Node 24 runtime and existing environment, the RabbitMQ
+management Service on port 15672, and direct pod IPs visible to RabbitMQ.
+
+```sh
+bash scripts/k8s-verify-scaling.sh
+```
+
+The script compares the installed manifest with the default render, checks
+three Ready workers and runs the following upgrade internally. To scale
+without the test, run this command separately on the default installation:
+
+```sh
+helm upgrade jobs helm/jobs --kube-context jobs -n jobs-helm-test \
+  --reuse-values --set worker.replicaCount=5 --wait --timeout 5m
+```
+
+Expect five distinct worker IPs and five Ready pods. The script compares
+UIDs, specs and ConfigMap data for the API, PostgreSQL, RabbitMQ, Services,
+configuration and PVCs before and after the upgrade. Pod readiness alone
+does not establish an AMQP connection or successful processing.
+
+The script waits for five matching consumers on `jobs` and empty job,
+retry and dead queues. It submits ten shared `JobRequest` sum requests
+through the API, which builds the shared `JobMessage` envelopes. Expect
+positive acknowledgement deltas for each IP on the same consumer channels,
+ten acknowledgements in total, empty queues and ten correct first-attempt
+results in PostgreSQL. Management statistics can take several seconds to update.
+
+Expect `Removed terminal test rows: 10`. Cleanup targets only terminal sum
+jobs with the random payload printed for this run. If interrupted, inspect
+the queues and the matching rows before repeating. To clean up after processing
+settles, paste the exact printed JSON at the prompt:
+
+```sh
+read -r -p 'Test payload: ' payload
+kubectl --context jobs -n jobs-helm-test exec -i postgres-0 -- \
+  sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v payload="$1"' sh "$payload" <<'SQL'
+SELECT id, status FROM jobs WHERE type = 'sum' AND payload = :'payload'::jsonb;
+DELETE FROM jobs WHERE type = 'sum' AND payload = :'payload'::jsonb
+  AND status IN ('completed', 'failed') RETURNING id;
+SQL
+```
+
+Investigate unfinished rows or messages in retry/dead queues individually.
+The check never purges queues. It leaves the scaled release in place.
+After an upgrade, including a failed verification, restore three replicas
+with the same chart before repeating:
+
+```sh
+helm upgrade jobs helm/jobs --kube-context jobs -n jobs-helm-test \
+  --reuse-values --set worker.replicaCount=3 --wait --timeout 5m
+kubectl --context jobs -n jobs-helm-test rollout status deployment/worker
+kubectl --context jobs -n jobs-helm-test get deployment worker
+```
+
+Expect `3/3` Ready. Allow terminating pods to finish before rerunning.
+No namespace, release or PVC removal is necessary.

@@ -1,0 +1,114 @@
+// Stream into the API pod with Node 24 so credentials stay inside the pod.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { JobRequest, QUEUES } from "@jobs/shared";
+import { Client } from "pg";
+
+const ips = process.argv.slice(2);
+assert(ips.length === 5 && new Set(ips).size === 5, "Expected five worker pod IPs");
+const env = process.env;
+const auth = Buffer.from(`${env.RABBITMQ_USER}:${env.RABBITMQ_PASSWORD}`).toString("base64");
+
+async function management<T>(path: string): Promise<T[]> {
+  const response = await fetch(`http://${env.RABBITMQ_HOST}:15672/api/${path}`, {
+    headers: { Authorization: `Basic ${auth}` },
+    signal: AbortSignal.timeout(5000),
+  });
+  assert(response.ok, `RabbitMQ ${path}: HTTP ${response.status}`);
+  return (await response.json()) as T[];
+}
+
+type Consumer = { queue: { name: string }; channel_details: { peer_host: string; name: string } };
+type Channel = { name: string; message_stats?: { ack?: number } };
+type Queue = { name: string; messages?: number };
+
+async function sample() {
+  const consumers = (await management<Consumer>("consumers/%2F")).filter(
+    (c) => c.queue.name === QUEUES.JOBS,
+  );
+  const channels = await management<Channel>("channels");
+  const queues = await management<Queue>("queues/%2F");
+  const empty = Object.values(QUEUES).every(
+    (name) => queues.find((q) => q.name === name)?.messages === 0,
+  );
+  const workers = ips.map((ip) => {
+    const name = consumers.find((c) => c.channel_details.peer_host === ip)?.channel_details.name;
+    const channel = channels.find((c) => c.name === name);
+    return { ip, name, ack: channel?.message_stats?.ack ?? 0, connected: !!channel };
+  });
+  return empty && consumers.length === 5 && workers.every((w) => w.connected) ? workers : undefined;
+}
+
+async function waitForWorkers() {
+  for (let i = 0; i < 30; i++) {
+    const workers = await sample();
+    if (workers) return workers;
+    await sleep(2000);
+  }
+  throw new Error("Expected five jobs consumers and empty jobs, retry and dead queues");
+}
+
+const before = await waitForWorkers();
+const db = new Client({
+  host: env.POSTGRES_HOST,
+  port: Number(env.POSTGRES_PORT),
+  user: env.POSTGRES_USER,
+  password: env.POSTGRES_PASSWORD,
+  database: env.POSTGRES_DB,
+  connectionTimeoutMillis: 5000,
+  query_timeout: 5000,
+});
+// A random payload also identifies requests whose HTTP response is lost.
+const numbers = Array.from(randomBytes(16));
+const request = JobRequest.parse({ type: "sum", payload: { numbers } });
+const sum = numbers.reduce((a, b) => a + b, 0);
+const count = 10;
+const filter = "type = 'sum' AND payload = $1::jsonb";
+console.info("Test payload:", JSON.stringify(request.payload));
+let verified = false;
+await db.connect();
+try {
+  for (let i = 0; i < count; i++) {
+    const response = await fetch(`http://127.0.0.1:${env.PORT}/jobs`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+      signal: AbortSignal.timeout(10000),
+    });
+    assert.equal(response.status, 202);
+    await response.body?.cancel();
+  }
+  for (let i = 0; i < 30; i++) {
+    await sleep(2000);
+    const after = await sample();
+    if (!after) continue;
+    const deltas = after.map((worker, index) => {
+      assert.equal(worker.name, before[index].name, "Worker channel changed");
+      return worker.ack - before[index].ack;
+    });
+    if (!deltas.every((n) => n > 0) || deltas.reduce((a, b) => a + b, 0) !== count) continue;
+    const completed = await db.query(
+      `SELECT id FROM jobs WHERE ${filter} AND status = 'completed' AND attempts = 1 AND result = $2::jsonb`,
+      [request.payload, { sum }],
+    );
+    assert.equal(completed.rowCount, count, "Expected ten correct first-attempt results");
+    ips.forEach((ip, index) => console.info(ip, "jobs acknowledged:", deltas[index]));
+    console.info("All ten jobs completed with sum", sum);
+    verified = true;
+    break;
+  }
+  assert(verified, "Timed out waiting for ten acknowledgements across all five workers");
+} finally {
+  try {
+    const deleted = await db.query(
+      `DELETE FROM jobs WHERE ${filter} AND status IN ('completed','failed')`,
+      [request.payload],
+    );
+    console.info("Removed terminal test rows:", deleted.rowCount);
+    const remaining = await db.query(`SELECT id FROM jobs WHERE ${filter}`, [request.payload]);
+    assert.equal(remaining.rowCount, 0, "Unfinished test rows remain; inspect the printed payload");
+  } finally {
+    await db.end();
+  }
+}
