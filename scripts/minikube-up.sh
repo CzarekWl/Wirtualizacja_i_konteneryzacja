@@ -5,24 +5,43 @@ set -euo pipefail
 K8S_CONTEXT="${K8S_CONTEXT:-jobs}"
 K8S_NAMESPACE="${K8S_NAMESPACE:-jobs}"
 MONITORING_ENABLED="${MONITORING_ENABLED:-true}"
+MINIKUBE_DRIVER="${MINIKUBE_DRIVER:-$(minikube config get driver 2>/dev/null || echo docker)}"
 
-for tool in minikube kubectl docker terraform; do
+for tool in minikube kubectl terraform node; do
   command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
 done
-docker info >/dev/null 2>&1 || { echo "Docker daemon is not running" >&2; exit 1; }
+case "$MINIKUBE_DRIVER" in
+  docker|podman)
+    command -v "$MINIKUBE_DRIVER" >/dev/null || { echo "Missing required tool: $MINIKUBE_DRIVER" >&2; exit 1; }
+    "$MINIKUBE_DRIVER" info >/dev/null 2>&1 || { echo "${MINIKUBE_DRIVER} daemon is not running" >&2; exit 1; }
+    ;;
+esac
 [ -f .env ] || { echo "Missing .env (copy .env.example and fill it in)" >&2; exit 1; }
 
-minikube start -p "$K8S_CONTEXT" --driver=docker \
+minikube start -p "$K8S_CONTEXT" --driver="$MINIKUBE_DRIVER" \
   --cpus="${MINIKUBE_CPUS:-2}" --memory="${MINIKUBE_MEMORY:-6144}"
 
 kubectl --context "$K8S_CONTEXT" wait --for=condition=Ready node --all --timeout=200s
 
-# Build directly inside Minikube's Docker daemon so `:local` tags always update in place.
-eval "$(minikube -p "$K8S_CONTEXT" docker-env)"
-docker build -f apps/api/Dockerfile -t jobs-api:local .
-docker build -f apps/worker/Dockerfile -t jobs-worker:local .
-API_IMAGE_DIGEST="$(docker image inspect -f '{{.Id}}' jobs-api:local)"
-WORKER_IMAGE_DIGEST="$(docker image inspect -f '{{.Id}}' jobs-worker:local)"
+# Build directly inside Minikube so `:local` tags always update in place across drivers.
+minikube -p "$K8S_CONTEXT" image build -f apps/api/Dockerfile -t jobs-api:local .
+minikube -p "$K8S_CONTEXT" image build -f apps/worker/Dockerfile -t jobs-worker:local .
+
+image_id() {
+  minikube -p "$K8S_CONTEXT" image ls --format json | node -e '
+    const tag = process.argv[1];
+    const images = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    const match = images.find((img) =>
+      (img.repoTags ?? img.RepoTags ?? []).some((t) => t === tag || t.endsWith("/" + tag)),
+    );
+    const id = match?.id ?? match?.Id;
+    if (!id) process.exit(1);
+    process.stdout.write(id);
+  ' "$1"
+}
+
+API_IMAGE_DIGEST="$(image_id jobs-api:local)"
+WORKER_IMAGE_DIGEST="$(image_id jobs-worker:local)"
 
 tf_vars=(
   -var="kube_context=${K8S_CONTEXT}"
