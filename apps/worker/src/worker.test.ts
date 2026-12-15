@@ -1,7 +1,7 @@
-import { Buffer } from "node:buffer";
-import { EventEmitter } from "node:events";
 import { JobMessage, QUEUES, type JobMessage as JobMessageType } from "@jobs/shared";
 import { connect, type ConfirmChannel, type ConsumeMessage } from "amqplib";
+import { Buffer } from "node:buffer";
+import { EventEmitter } from "node:events";
 import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { processCsvStatsJob } from "./csv-stats.js";
@@ -1882,7 +1882,7 @@ describe("worker", () => {
 
     const output = await metrics.register.metrics();
     expect(output).toContain('job_retries_total{type="sum"} 1');
-    expect(output).toContain('jobs_processed_total{type="sum",outcome="retried"} 1');
+    expect(output).not.toContain('jobs_processed_total{type="sum",outcome="retried"}');
     expect(output).toContain(
       'job_processing_duration_seconds_count{type="sum",outcome="retried"} 1',
     );

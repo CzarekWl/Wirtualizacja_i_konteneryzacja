@@ -12,7 +12,7 @@ resource "helm_release" "kube_prometheus_stack" {
 
   values = [
     yamlencode({
-      # Keep the local Minikube footprint lean enable only Prometheus + Operator.
+      # Disable Alertmanager and Grafana to keep the local Minikube footprint lean.
       alertmanager = { enabled = false }
       grafana      = { enabled = false }
       # Minikube binds control-plane metrics to 127.0.0.1, so cluster scrapes fail.

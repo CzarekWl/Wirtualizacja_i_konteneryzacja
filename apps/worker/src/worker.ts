@@ -448,7 +448,6 @@ async function consumeJob(
       return;
     }
     await publishJob(channel, QUEUES.RETRY, { ...job, attempt: attempt + 1 }, { mandatory: true });
-    metrics?.jobsProcessed.inc({ type: job.type, outcome: "retried" });
     metrics?.jobRetries.inc({ type: job.type });
     metrics?.jobProcessingDuration.observe({ type: job.type, outcome: "retried" }, durationSeconds);
   } else {

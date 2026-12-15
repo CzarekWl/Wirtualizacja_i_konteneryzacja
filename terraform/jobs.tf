@@ -6,16 +6,6 @@ resource "helm_release" "jobs" {
 
   values = [
     yamlencode({
-      api = {
-        image = {
-          digest = var.api_image_digest
-        }
-      }
-      worker = {
-        image = {
-          digest = var.worker_image_digest
-        }
-      }
       monitoring = {
         enabled = var.monitoring_enabled
       }

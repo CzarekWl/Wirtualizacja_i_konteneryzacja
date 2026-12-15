@@ -32,15 +32,3 @@ variable "monitoring_chart_version" {
   type        = string
   default     = "96.2.1"
 }
-
-variable "api_image_digest" {
-  description = "Optional local image ID/digest to trigger an API rolling update when :local images are rebuilt."
-  type        = string
-  default     = ""
-}
-
-variable "worker_image_digest" {
-  description = "Optional local image ID/digest to trigger a worker rolling update when :local images are rebuilt."
-  type        = string
-  default     = ""
-}

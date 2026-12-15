@@ -19,7 +19,7 @@ export function createWorkerMetrics(): WorkerMetrics {
     register,
     jobsProcessed: new Counter({
       name: "jobs_processed_total",
-      help: "Total number of jobs processed by outcome",
+      help: "Total number of jobs processed by terminal outcome",
       labelNames: ["type", "outcome"] as const,
       registers: [register],
     }),
@@ -37,8 +37,9 @@ export function createWorkerMetrics(): WorkerMetrics {
     }),
     jobProcessingDuration: new Histogram({
       name: "job_processing_duration_seconds",
-      help: "Duration of job processing in seconds",
+      help: "Duration of job handler execution in seconds",
       labelNames: ["type", "outcome"] as const,
+      buckets: [0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
       registers: [register],
     }),
   };

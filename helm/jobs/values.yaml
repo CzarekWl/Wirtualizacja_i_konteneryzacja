@@ -6,7 +6,6 @@ api:
     repository: jobs-api
     tag: local
     pullPolicy: Never
-    digest: ""
   service:
     type: ClusterIP
     port: 3000
@@ -24,7 +23,6 @@ worker:
     repository: jobs-worker
     tag: local
     pullPolicy: Never
-    digest: ""
   terminationGracePeriodSeconds: 70
   resources:
     requests:

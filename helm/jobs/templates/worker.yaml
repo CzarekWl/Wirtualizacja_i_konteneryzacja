@@ -13,9 +13,6 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        {{- if .Values.worker.image.digest }}
-        checksum/image: {{ .Values.worker.image.digest | quote }}
-        {{- end }}
       labels:
         {{- include "jobs.selectorLabels" (dict "component" "worker") | nindent 8 }}
         {{- include "jobs.labels" . | nindent 8 }}
