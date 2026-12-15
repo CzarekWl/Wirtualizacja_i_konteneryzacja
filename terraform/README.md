@@ -11,13 +11,12 @@ manage them. The namespace must exist before the Secret script can apply the
 Secret, so bootstrap the Terraform-managed namespace first. Both Terraform
 commands below use the same `terraform/` working directory and state.
 
-For a clean local test namespace, from the repository root, start the Minikube
-profile and prepare the local images. Ensure the ignored `.env` file contains
-the required credentials. Starting Minikube directly does not apply or change
-resources in the profile's default `jobs` namespace:
+For the local deployment, from the repository root, start the Minikube `jobs`
+profile with its agreed memory allocation and prepare the local images. Ensure
+the ignored `.env` file contains the required credentials:
 
 ```sh
-minikube -p jobs start
+minikube -p jobs start --memory=6144
 docker build -f apps/api/Dockerfile -t jobs-api:local .
 docker build -f apps/worker/Dockerfile -t jobs-worker:local .
 minikube -p jobs image load jobs-api:local
@@ -33,17 +32,15 @@ terraform -chdir=terraform init
 terraform -chdir=terraform apply \
   -target=kubernetes_namespace_v1.jobs \
   -var="kube_context=jobs" \
-  -var="namespace=jobs-terraform-test" \
-  -var="release_name=jobs-terraform-test"
+  -var="namespace=jobs" \
+  -var="release_name=jobs"
 ```
 
 Generate `jobs-secrets` in that namespace using the existing K8S-6 script.
-`K8S_APPLY_CONFIGMAP=false` leaves ConfigMap creation to Helm:
 
 ```sh
 K8S_CONTEXT=jobs \
-K8S_NAMESPACE=jobs-terraform-test \
-K8S_APPLY_CONFIGMAP=false \
+K8S_NAMESPACE=jobs \
   bash scripts/k8s-secrets.sh
 ```
 
@@ -52,31 +49,31 @@ Review the plan, then deploy and scale the release through Terraform:
 ```sh
 terraform -chdir=terraform plan \
   -var="kube_context=jobs" \
-  -var="namespace=jobs-terraform-test" \
-  -var="release_name=jobs-terraform-test" \
+  -var="namespace=jobs" \
+  -var="release_name=jobs" \
   -var="worker_replicas=2"
 terraform -chdir=terraform apply \
   -var="kube_context=jobs" \
-  -var="namespace=jobs-terraform-test" \
-  -var="release_name=jobs-terraform-test" \
+  -var="namespace=jobs" \
+  -var="release_name=jobs" \
   -var="worker_replicas=2"
 
 terraform -chdir=terraform apply \
   -var="kube_context=jobs" \
-  -var="namespace=jobs-terraform-test" \
-  -var="release_name=jobs-terraform-test" \
+  -var="namespace=jobs" \
+  -var="release_name=jobs" \
   -var="worker_replicas=3"
 ```
 
 Check the release and resources with `helm list -A` and
-`kubectl --context jobs get all,pvc -n jobs-terraform-test`. Terraform waits
+`kubectl --context jobs get all,pvc -n jobs`. Terraform waits
 for the chart resources during apply. Inspect readiness and replica counts
 with:
 
 ```sh
-kubectl --context jobs rollout status deployment/api -n jobs-terraform-test
-kubectl --context jobs rollout status deployment/worker -n jobs-terraform-test
-kubectl --context jobs get statefulsets,pods -n jobs-terraform-test
+kubectl --context jobs rollout status deployment/api -n jobs
+kubectl --context jobs rollout status deployment/worker -n jobs
+kubectl --context jobs get statefulsets,pods -n jobs
 ```
 
 After verification, destroy both the release and namespace using the same
@@ -86,8 +83,8 @@ before the namespace; no `helm uninstall` or namespace deletion is required:
 ```sh
 terraform -chdir=terraform destroy \
   -var="kube_context=jobs" \
-  -var="namespace=jobs-terraform-test" \
-  -var="release_name=jobs-terraform-test" \
+  -var="namespace=jobs" \
+  -var="release_name=jobs" \
   -var="worker_replicas=3"
 helm list -A
 kubectl --context jobs get namespaces

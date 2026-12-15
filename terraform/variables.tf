@@ -30,6 +30,8 @@ variable "worker_replicas" {
     condition     = var.worker_replicas > 0 && var.worker_replicas == floor(var.worker_replicas)
     error_message = "worker_replicas must be a positive integer."
   }
+}
+
 variable "monitoring_enabled" {
   description = "Install kube-prometheus-stack and enable Prometheus scraping in the jobs chart."
   type        = bool
