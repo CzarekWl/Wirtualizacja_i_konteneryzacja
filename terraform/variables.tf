@@ -14,3 +14,20 @@ variable "namespace" {
   type        = string
   default     = "jobs"
 }
+
+variable "release_name" {
+  description = "Name of the Helm release for the jobs stack."
+  type        = string
+  default     = "jobs"
+}
+
+variable "worker_replicas" {
+  description = "Number of worker replicas to run."
+  type        = number
+  default     = 3
+
+  validation {
+    condition     = var.worker_replicas > 0 && var.worker_replicas == floor(var.worker_replicas)
+    error_message = "worker_replicas must be a positive integer."
+  }
+}
