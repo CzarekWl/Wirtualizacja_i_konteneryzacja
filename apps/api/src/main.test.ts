@@ -1,3 +1,4 @@
+import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -29,6 +30,7 @@ import { startServer } from "./index.js";
 
 const originalEnv = {
   PORT: process.env.PORT,
+  METRICS_PORT: process.env.METRICS_PORT,
   DATABASE_URL: process.env.DATABASE_URL,
   POSTGRES_HOST: process.env.POSTGRES_HOST,
   POSTGRES_PORT: process.env.POSTGRES_PORT,
@@ -330,6 +332,91 @@ describe("API server startup", () => {
         shutdown();
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
+    }
+  });
+
+  it("rejects an invalid METRICS_PORT on startup", () => {
+    process.env.DATABASE_URL = "postgresql://jobs:jobs@127.0.0.1:5432/jobs";
+    process.env.METRICS_PORT = "invalid";
+
+    expect(() => startServer()).toThrow("METRICS_PORT must be an integer between 1 and 65535");
+  });
+
+  it("starts the metrics server when METRICS_PORT is valid and closes it on shutdown", async () => {
+    const probe = createNetServer();
+    await new Promise<void>((resolve) => probe.listen(0, resolve));
+    const { port } = probe.address() as AddressInfo;
+    await new Promise<void>((resolve, reject) =>
+      probe.close((error) => (error ? reject(error) : resolve())),
+    );
+
+    process.env.PORT = "0";
+    process.env.METRICS_PORT = String(port);
+    process.env.DATABASE_URL = "postgresql://jobs:jobs@127.0.0.1:5432/jobs";
+
+    const { server, metricsServer, shutdown } = startServer();
+    expect(metricsServer).toBeDefined();
+
+    try {
+      if (!server.listening) {
+        await new Promise<void>((resolve) => server.once("listening", resolve));
+      }
+      if (metricsServer && !metricsServer.listening) {
+        await new Promise<void>((resolve) => metricsServer.once("listening", resolve));
+      }
+
+      const response = await fetch(`http://127.0.0.1:${port}/metrics`);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("process_cpu_");
+
+      const serverClosed = new Promise<void>((resolve) => server.once("close", resolve));
+      const metricsClosed = new Promise<void>((resolve) => metricsServer?.once("close", resolve));
+      shutdown();
+      await Promise.all([serverClosed, metricsClosed]);
+      expect(metricsServer?.listening).toBe(false);
+    } finally {
+      if (server.listening) {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+      if (metricsServer?.listening) {
+        await new Promise<void>((resolve) => metricsServer.close(() => resolve()));
+      }
+    }
+  });
+
+  it("handles a metrics server bind error gracefully and triggers shutdown", async () => {
+    const blocker = createNetServer();
+    await new Promise<void>((resolve) => blocker.listen(0, resolve));
+    const { port } = blocker.address() as AddressInfo;
+
+    process.env.PORT = "0";
+    process.env.METRICS_PORT = String(port);
+    process.env.DATABASE_URL = "postgresql://jobs:jobs@127.0.0.1:5432/jobs";
+
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { server, metricsServer } = startServer();
+
+    try {
+      await vi.waitFor(() => {
+        expect(consoleError).toHaveBeenCalledWith("Metrics server failed", {
+          error: expect.any(Error) as unknown,
+        });
+      });
+      expect(process.exitCode).toBe(1);
+      await vi.waitFor(() => expect(poolEnd).toHaveBeenCalledTimes(1));
+      expect(server.listening).toBe(false);
+      expect(metricsServer?.listening).toBe(false);
+    } finally {
+      consoleError.mockRestore();
+      if (server.listening) {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+      if (metricsServer?.listening) {
+        await new Promise<void>((resolve) => metricsServer.close(() => resolve()));
+      }
+      await new Promise<void>((resolve, reject) =>
+        blocker.close((error) => (error ? reject(error) : resolve())),
+      );
     }
   });
 });

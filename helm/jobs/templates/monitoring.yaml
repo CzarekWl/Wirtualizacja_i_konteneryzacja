@@ -1,0 +1,46 @@
+{{- if .Values.monitoring.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: api
+  labels:
+    {{- include "jobs.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "jobs.selectorLabels" (dict "component" "api") | nindent 6 }}
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.monitoring.scrapeInterval }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: worker
+  labels:
+    {{- include "jobs.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "jobs.selectorLabels" (dict "component" "worker") | nindent 6 }}
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.monitoring.scrapeInterval }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: rabbitmq
+  labels:
+    {{- include "jobs.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "jobs.selectorLabels" (dict "component" "rabbitmq") | nindent 6 }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.monitoring.scrapeInterval }}
+{{- end }}

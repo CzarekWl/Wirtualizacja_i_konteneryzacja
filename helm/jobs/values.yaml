@@ -1,6 +1,7 @@
 api:
   replicaCount: 1
   containerPort: 3000
+  metricsPort: 9100
   image:
     repository: jobs-api
     tag: local
@@ -17,6 +18,7 @@ api:
 
 worker:
   replicaCount: 3
+  metricsPort: 9100
   image:
     repository: jobs-worker
     tag: local
@@ -55,6 +57,7 @@ rabbitmq:
   service:
     amqpPort: 5672
     managementPort: 15672
+    prometheusPort: 15692
   storage:
     size: 1Gi
     accessMode: ReadWriteOnce
@@ -72,3 +75,7 @@ config:
 
 secrets:
   existingSecret: jobs-secrets
+
+monitoring:
+  enabled: false
+  scrapeInterval: 30s

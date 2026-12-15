@@ -14,3 +14,21 @@ variable "namespace" {
   type        = string
   default     = "jobs"
 }
+
+variable "monitoring_enabled" {
+  description = "Install kube-prometheus-stack and enable Prometheus scraping in the jobs chart."
+  type        = bool
+  default     = true
+}
+
+variable "monitoring_namespace" {
+  description = "Namespace for kube-prometheus-stack."
+  type        = string
+  default     = "monitoring"
+}
+
+variable "monitoring_chart_version" {
+  description = "Pinned kube-prometheus-stack Helm chart version."
+  type        = string
+  default     = "96.2.1"
+}

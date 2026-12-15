@@ -1,8 +1,15 @@
 import type { Server } from "node:http";
 import { pathToFileURL } from "node:url";
-import { buildDatabaseUrl, buildRabbitMqUrl, SHARED_PACKAGE_NAME } from "@jobs/shared";
+import {
+  buildDatabaseUrl,
+  buildRabbitMqUrl,
+  createMetricsServer,
+  parseMetricsPort,
+  SHARED_PACKAGE_NAME,
+} from "@jobs/shared";
 import { createApp } from "./app.js";
 import { createPool } from "./database.js";
+import { createApiMetrics } from "./metrics.js";
 import { createRabbitPublisher } from "./rabbitmq.js";
 
 export { SHARED_PACKAGE_NAME };
@@ -24,6 +31,7 @@ export function startServer() {
     );
   }
 
+  const metricsPort = parseMetricsPort(process.env.METRICS_PORT);
   const pool = createPool(connectionString);
   const rabbitMqUrl =
     process.env.RABBITMQ_URL ||
@@ -34,13 +42,17 @@ export function startServer() {
       password: process.env.RABBITMQ_PASSWORD,
     });
   const publisher = createRabbitPublisher(rabbitMqUrl);
-  const app = createApp(pool, publisher);
+  const metrics = createApiMetrics();
+  const app = createApp(pool, publisher, metrics);
   const port = Number(process.env.PORT ?? 3000);
   const server = app.listen(port, () => {
     console.info(`API listening on port ${port}`);
   });
+  const metricsServer =
+    metricsPort === undefined ? undefined : createMetricsServer(metrics.register);
 
   let isShuttingDown = false;
+  let metricsServerFailed = false;
   const shutdown = () => {
     if (isShuttingDown) {
       return;
@@ -49,6 +61,14 @@ export function startServer() {
     isShuttingDown = true;
     process.removeListener("SIGINT", shutdown);
     process.removeListener("SIGTERM", shutdown);
+    if (metricsServer && (!metricsServerFailed || metricsServer.listening)) {
+      metricsServer.close((error) => {
+        if (error) {
+          console.error("Failed to close metrics server");
+          process.exitCode = 1;
+        }
+      });
+    }
     server.close((error) => {
       if (error) {
         console.error("Failed to close API server");
@@ -66,10 +86,20 @@ export function startServer() {
     });
   };
 
+  if (metricsServer && metricsPort !== undefined) {
+    metricsServer.on("error", (error) => {
+      metricsServerFailed = true;
+      console.error("Metrics server failed", { error });
+      process.exitCode = 1;
+      shutdown();
+    });
+    metricsServer.listen(metricsPort);
+  }
+
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
 
-  return { server, pool, shutdown };
+  return { server, metricsServer, pool, shutdown };
 }
 
 const isMainModule =

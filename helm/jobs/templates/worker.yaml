@@ -35,7 +35,17 @@ spec:
               drop: ["ALL"]
           resources:
             {{- toYaml .Values.worker.resources | nindent 12 }}
+          {{- if .Values.monitoring.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.worker.metricsPort }}
+              protocol: TCP
+          {{- end }}
           env:
+            {{- if .Values.monitoring.enabled }}
+            - name: METRICS_PORT
+              value: {{ .Values.worker.metricsPort | quote }}
+            {{- end }}
             - name: POSTGRES_HOST
               valueFrom:
                 configMapKeyRef:

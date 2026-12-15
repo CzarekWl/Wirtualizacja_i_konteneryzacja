@@ -1,3 +1,15 @@
+{{- if .Values.monitoring.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rabbitmq-plugins
+  labels:
+    {{- include "jobs.labels" . | nindent 4 }}
+data:
+  enabled_plugins: |
+    [rabbitmq_management,rabbitmq_prometheus].
+---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -19,6 +31,7 @@ kind: Service
 metadata:
   name: rabbitmq
   labels:
+    {{- include "jobs.selectorLabels" (dict "component" "rabbitmq") | nindent 4 }}
     {{- include "jobs.labels" . | nindent 4 }}
 spec:
   type: ClusterIP
@@ -33,6 +46,12 @@ spec:
       port: {{ .Values.rabbitmq.service.managementPort }}
       targetPort: management
       protocol: TCP
+    {{- if .Values.monitoring.enabled }}
+    - name: metrics
+      port: {{ .Values.rabbitmq.service.prometheusPort }}
+      targetPort: metrics
+      protocol: TCP
+    {{- end }}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -66,6 +85,11 @@ spec:
             - name: management
               containerPort: 15672
               protocol: TCP
+            {{- if .Values.monitoring.enabled }}
+            - name: metrics
+              containerPort: 15692
+              protocol: TCP
+            {{- end }}
           env:
             - name: POD_NAME
               valueFrom:
@@ -102,6 +126,18 @@ spec:
           volumeMounts:
             - name: rabbitmq-data
               mountPath: /var/lib/rabbitmq
+            {{- if .Values.monitoring.enabled }}
+            - name: rabbitmq-plugins
+              mountPath: /etc/rabbitmq/enabled_plugins
+              subPath: enabled_plugins
+              readOnly: true
+            {{- end }}
+      {{- if .Values.monitoring.enabled }}
+      volumes:
+        - name: rabbitmq-plugins
+          configMap:
+            name: rabbitmq-plugins
+      {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: rabbitmq-data
