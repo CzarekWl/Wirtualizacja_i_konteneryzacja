@@ -40,13 +40,24 @@ export function createMetricsServer(register: MetricsRegistry): Server {
   });
 }
 
-export async function startMetricsServer(port: number, register: MetricsRegistry): Promise<Server> {
+export async function startMetricsServer(
+  port: number,
+  register: MetricsRegistry,
+  onError?: (error: Error) => void,
+): Promise<Server> {
   const server = createMetricsServer(register);
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, () => {
       server.removeListener("error", reject);
+      server.on("error", (error) => {
+        if (onError) {
+          onError(error);
+        } else {
+          console.error("Metrics server error");
+        }
+      });
       resolve();
     });
   });

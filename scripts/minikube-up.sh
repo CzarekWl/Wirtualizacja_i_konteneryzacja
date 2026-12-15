@@ -13,16 +13,16 @@ docker info >/dev/null 2>&1 || { echo "Docker daemon is not running" >&2; exit 1
 [ -f .env ] || { echo "Missing .env (copy .env.example and fill it in)" >&2; exit 1; }
 
 minikube start -p "$K8S_CONTEXT" --driver=docker \
-  --cpus="${MINIKUBE_CPUS:-2}" --memory="${MINIKUBE_MEMORY:-4096}"
+  --cpus="${MINIKUBE_CPUS:-2}" --memory="${MINIKUBE_MEMORY:-6144}"
 
 kubectl --context "$K8S_CONTEXT" wait --for=condition=Ready node --all --timeout=200s
 
+# Build directly inside Minikube's Docker daemon so `:local` tags always update in place.
+eval "$(minikube -p "$K8S_CONTEXT" docker-env)"
 docker build -f apps/api/Dockerfile -t jobs-api:local .
 docker build -f apps/worker/Dockerfile -t jobs-worker:local .
 API_IMAGE_DIGEST="$(docker image inspect -f '{{.Id}}' jobs-api:local)"
 WORKER_IMAGE_DIGEST="$(docker image inspect -f '{{.Id}}' jobs-worker:local)"
-minikube -p "$K8S_CONTEXT" image load jobs-api:local
-minikube -p "$K8S_CONTEXT" image load jobs-worker:local
 
 tf_vars=(
   -var="kube_context=${K8S_CONTEXT}"

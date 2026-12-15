@@ -529,7 +529,9 @@ export async function runWorker({
       return;
     }
     if (metricsPort !== undefined) {
-      metricsServer = await startMetricsServer(metricsPort, metrics.register);
+      metricsServer = await startMetricsServer(metricsPort, metrics.register, () =>
+        fail(new Error("Metrics server error")),
+      );
     }
     await pool.query("SELECT 1");
     if (signal.aborted) {

@@ -247,8 +247,7 @@ Optional overrides:
 
 ```sh
 MONITORING_ENABLED=false pnpm k8s:up              # skip Prometheus stack
-MINIKUBE_CPUS=4 MINIKUBE_MEMORY=6144 pnpm k8s:up  # increase cluster resources
-pnpm k8s:secrets                                  # refresh jobs-secrets after .env edits
+MINIKUBE_CPUS=4 MINIKUBE_MEMORY=8192 pnpm k8s:up  # increase cluster resources
 pnpm k8s:down                                     # delete the Minikube cluster
 ```
 
@@ -261,7 +260,7 @@ kubectl --context jobs -n monitoring port-forward svc/kube-prometheus-stack-prom
 ```
 
 > [!NOTE]
-> `/metrics` on both the API and worker is served on a dedicated internal port (`METRICS_PORT=9100`), never on the public API port (`3000`). Credentials are loaded directly from `.env` into a Kubernetes `Secret` so they are never written to Terraform state. A Kubernetes `Secret` is base64-encoded, not encrypted; this setup is for local Minikube.
+> `/metrics` on both the API and worker is served on a dedicated internal port (`METRICS_PORT=9100`), never on the public API port (`3000`). Credentials are loaded from `.env` into `jobs-secrets` (base64-encoded, not encrypted; local Minikube only) so they are never written to Terraform state. PostgreSQL and RabbitMQ initialize their stored passwords only once on an empty volume, and pods read `secretKeyRef` only at startup — to change credentials locally, recreate the cluster with `pnpm k8s:down && pnpm k8s:up`.
 
 ### Helm chart
 

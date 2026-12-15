@@ -1,5 +1,5 @@
 import type { AddressInfo } from "node:net";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createMetricsServer,
   parseMetricsPort,
@@ -94,6 +94,25 @@ describe("metrics server", () => {
     } finally {
       await new Promise<void>((resolve, reject) => {
         first.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
+  });
+
+  it("handles runtime server errors after listen without an unhandled exception", async () => {
+    const registry: MetricsRegistry = {
+      contentType: "text/plain",
+      metrics: () => Promise.resolve(""),
+    };
+    const onError = vi.fn();
+    const server = await startMetricsServer(0, registry, onError);
+
+    try {
+      const runtimeError = new Error("EMFILE");
+      server.emit("error", runtimeError);
+      expect(onError).toHaveBeenCalledExactlyOnceWith(runtimeError);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
       });
     }
   });

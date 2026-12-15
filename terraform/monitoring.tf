@@ -8,12 +8,17 @@ resource "helm_release" "kube_prometheus_stack" {
   namespace        = var.monitoring_namespace
   create_namespace = true
   wait             = true
+  timeout          = 600
 
   values = [
     yamlencode({
-      # Keep the local Minikube footprint lean; enable only Prometheus + Operator.
+      # Keep the local Minikube footprint lean enable only Prometheus + Operator.
       alertmanager = { enabled = false }
       grafana      = { enabled = false }
+      # Minikube binds control-plane metrics to 127.0.0.1, so cluster scrapes fail.
+      kubeControllerManager = { enabled = false }
+      kubeScheduler         = { enabled = false }
+      kubeEtcd              = { enabled = false }
       prometheus = {
         prometheusSpec = {
           serviceMonitorSelectorNilUsesHelmValues = false
