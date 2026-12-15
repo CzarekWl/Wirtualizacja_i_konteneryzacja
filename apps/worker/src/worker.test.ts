@@ -5,6 +5,7 @@ import { connect, type ConfirmChannel, type ConsumeMessage } from "amqplib";
 import { Pool } from "pg";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { processCsvStatsJob } from "./csv-stats.js";
+import { createWorkerMetrics } from "./metrics.js";
 import { processSumJob, runWorker } from "./worker.js";
 
 vi.mock("amqplib", () => ({ connect: vi.fn() }));
@@ -1812,5 +1813,103 @@ describe("worker", () => {
     await failed;
     expect(connection.close).toHaveBeenCalledOnce();
     expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("records completed job metrics and shuts down the metrics server", async () => {
+    const { shutdown, receive, channel } = fixture();
+    const metrics = createWorkerMetrics();
+    const running = runWorker({
+      databaseUrl: "postgresql://jobs:jobs@127.0.0.1:5432/jobs",
+      rabbitMqUrl: "amqp://jobs:jobs@127.0.0.1:5672",
+      signal: shutdown.signal,
+      metricsPort: 0,
+      metrics,
+    });
+    (await receive)(delivery());
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledOnce());
+    shutdown.abort();
+    await running;
+
+    const output = await metrics.register.metrics();
+    expect(output).toContain('jobs_processed_total{type="sum",outcome="completed"} 1');
+    expect(output).toContain(
+      'job_processing_duration_seconds_count{type="sum",outcome="completed"} 1',
+    );
+  });
+
+  it("records dead-letter metrics when recovering a dead_letter_pending job", async () => {
+    const { shutdown, receive, channel } = fixture({
+      status: "dead_letter_pending",
+      attempts: 3,
+      leaseOwner: null,
+      leaseActive: false,
+    });
+    const metrics = createWorkerMetrics();
+    const running = runWorker({
+      databaseUrl: "postgresql://jobs:jobs@127.0.0.1:5432/jobs",
+      rabbitMqUrl: "amqp://jobs:jobs@127.0.0.1:5672",
+      signal: shutdown.signal,
+      metrics,
+    });
+    (await receive)(delivery());
+    await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
+    channel.sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledOnce());
+    shutdown.abort();
+    await running;
+
+    const output = await metrics.register.metrics();
+    expect(output).toContain('jobs_processed_total{type="sum",outcome="dead_lettered"} 1');
+    expect(output).toContain('job_dead_letters_total{type="sum"} 1');
+  });
+
+  it("records retry metrics when a job handler fails before max attempts", async () => {
+    const { shutdown, receive, channel } = fixture();
+    const metrics = createWorkerMetrics();
+    const running = runWorker({
+      databaseUrl: "postgresql://jobs:jobs@127.0.0.1:5432/jobs",
+      rabbitMqUrl: "amqp://jobs:jobs@127.0.0.1:5672",
+      signal: shutdown.signal,
+      handlers: { sum: vi.fn().mockRejectedValue(new Error("transient failure")) },
+      metrics,
+    });
+    (await receive)(delivery());
+    await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
+    channel.sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledOnce());
+    shutdown.abort();
+    await running;
+
+    const output = await metrics.register.metrics();
+    expect(output).toContain('job_retries_total{type="sum"} 1');
+    expect(output).toContain('jobs_processed_total{type="sum",outcome="retried"} 1');
+    expect(output).toContain(
+      'job_processing_duration_seconds_count{type="sum",outcome="retried"} 1',
+    );
+  });
+
+  it("records dead-letter duration metrics when the third attempt fails", async () => {
+    const { shutdown, receive, channel } = fixture({ attempts: 2 });
+    const metrics = createWorkerMetrics();
+    const running = runWorker({
+      databaseUrl: "postgresql://jobs:jobs@127.0.0.1:5432/jobs",
+      rabbitMqUrl: "amqp://jobs:jobs@127.0.0.1:5672",
+      signal: shutdown.signal,
+      handlers: { sum: vi.fn().mockRejectedValue(new Error("permanent failure")) },
+      metrics,
+    });
+    (await receive)(delivery(JSON.stringify({ ...sumJob, attempt: 3 })));
+    await vi.waitFor(() => expect(channel.sendToQueue).toHaveBeenCalledOnce());
+    channel.sendToQueue.mock.calls[0]?.[3]?.(null, {});
+    await vi.waitFor(() => expect(channel.ack).toHaveBeenCalledOnce());
+    shutdown.abort();
+    await running;
+
+    const output = await metrics.register.metrics();
+    expect(output).toContain('jobs_processed_total{type="sum",outcome="dead_lettered"} 1');
+    expect(output).toContain('job_dead_letters_total{type="sum"} 1');
+    expect(output).toContain(
+      'job_processing_duration_seconds_count{type="sum",outcome="dead_lettered"} 1',
+    );
   });
 });

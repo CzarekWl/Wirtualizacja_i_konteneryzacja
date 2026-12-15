@@ -39,6 +39,7 @@ const originalEnv = {
   RABBITMQ_USER: process.env.RABBITMQ_USER,
   RABBITMQ_PASSWORD: process.env.RABBITMQ_PASSWORD,
   WORKER_SHUTDOWN_TIMEOUT_MS: process.env.WORKER_SHUTDOWN_TIMEOUT_MS,
+  METRICS_PORT: process.env.METRICS_PORT,
 };
 const originalExitCode = process.exitCode;
 const originalArgv = process.argv;
@@ -59,6 +60,7 @@ beforeEach(() => {
   delete process.env.RABBITMQ_USER;
   delete process.env.RABBITMQ_PASSWORD;
   delete process.env.WORKER_SHUTDOWN_TIMEOUT_MS;
+  delete process.env.METRICS_PORT;
   workerMocks.runWorker.mockReset();
 });
 
@@ -247,5 +249,19 @@ describe("worker entry point", () => {
       "Worker stopped after a connection, initialization, or message handling failure",
     );
     expect(process.exitCode).toBe(1);
+  });
+
+  it("rejects an invalid METRICS_PORT before starting the worker", async () => {
+    process.env.DATABASE_URL = "postgresql://localhost/jobs";
+    process.env.RABBITMQ_URL = "amqp://broker";
+    process.env.METRICS_PORT = "not-a-port";
+
+    await main();
+
+    expect(console.error).toHaveBeenCalledExactlyOnceWith(
+      "METRICS_PORT must be an integer between 1 and 65535",
+    );
+    expect(process.exitCode).toBe(1);
+    expect(workerMocks.runWorker).not.toHaveBeenCalled();
   });
 });

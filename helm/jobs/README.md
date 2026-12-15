@@ -7,26 +7,23 @@ does not create or store credentials.
 
 ## Local Minikube
 
-Start the project’s Minikube profile and build/load the local application
-images. The API and worker use `imagePullPolicy: Never`, so Minikube must have
-both images before the pods are created:
+For the full local Minikube + Terraform + Helm deployment into the `jobs` namespace (including building/loading local images, creating `jobs-secrets`, and installing Prometheus), run `pnpm k8s:up` from the repository root.
+
+To install the chart manually into an isolated test namespace, start the project's Minikube profile and build/load the local application images. The API and worker use `imagePullPolicy: Never`, so Minikube must have both images before the pods are created:
 
 ```sh
-pnpm k8s:up
+minikube start -p jobs
 docker build -f apps/api/Dockerfile -t jobs-api:local .
 docker build -f apps/worker/Dockerfile -t jobs-worker:local .
 minikube -p jobs image load jobs-api:local
 minikube -p jobs image load jobs-worker:local
 ```
 
-Create the target namespace, then use the existing K8S-6 script to generate
-`jobs-secrets` from the repository’s ignored `.env` file. Set
-`K8S_APPLY_CONFIGMAP=false` because the chart manages `jobs-config`:
+Create the target namespace, then generate `jobs-secrets` from the repository's ignored `.env` file:
 
 ```sh
 kubectl --context jobs create namespace jobs-helm-test
-K8S_CONTEXT=jobs K8S_NAMESPACE=jobs-helm-test K8S_APPLY_CONFIGMAP=false \
-  bash scripts/k8s-secrets.sh
+K8S_CONTEXT=jobs K8S_NAMESPACE=jobs-helm-test bash scripts/k8s-secrets.sh
 helm lint helm/jobs
 helm template jobs helm/jobs
 helm install jobs helm/jobs --namespace jobs-helm-test --wait

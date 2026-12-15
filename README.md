@@ -212,124 +212,56 @@ pnpm build         # build every package
 pnpm audit         # dependency audit (high severity)
 ```
 
-## Kubernetes (minikube)
+## Kubernetes (Minikube + Terraform + Helm)
 
-Requires `minikube`, `kubectl`, and Docker.
+Requires `minikube`, `kubectl`, `docker`, and `terraform`.
 
-```sh
-pnpm k8s:up      # start minikube; apply config + secrets
-pnpm k8s:secrets # refresh config + secrets after .env changes
-pnpm k8s:down    # delete the environment
+### Architecture & metrics flow
+
+```mermaid
+flowchart LR
+  Client["Client / Demo"] -->|HTTP :3000| API["API Deployment"]
+  API -->|SQL :5432| PG[("PostgreSQL<br/>StatefulSet")]
+  API -->|AMQP :5672| RMQ[("RabbitMQ<br/>StatefulSet")]
+  RMQ -->|jobs / retry / dead| Worker["Worker Deployment (x3)"]
+  Worker -->|SQL :5432| PG
+
+  subgraph Monitoring["monitoring namespace (kube-prometheus-stack)"]
+    Prom["Prometheus"]
+  end
+
+  Prom -. "PodMonitor :9100/metrics" .-> API
+  Prom -. "PodMonitor :9100/metrics" .-> Worker
+  Prom -. "ServiceMonitor :15692/metrics" .-> RMQ
 ```
 
-The API uses a ClusterIP Service. Use `kubectl --context jobs port-forward
-service/api 8080:3000` to access it from the host. Override Minikube resources
-with `MINIKUBE_CPUS` and `MINIKUBE_MEMORY`.
+### Quick start (one command)
 
-### PostgreSQL with persistent storage
-
-Start the Minikube profile:
+Make sure `.env` exists (`cp .env.example .env` and fill in credentials), then start the entire local Kubernetes stack (Minikube, local Docker images, `jobs-secrets`, Prometheus via `kube-prometheus-stack`, and the `helm/jobs` release managed by Terraform):
 
 ```sh
 pnpm k8s:up
 ```
 
-`pnpm k8s:up` starts the `jobs` profile, waits for its node, and creates
-`jobs-config` and `jobs-secrets`. The PostgreSQL manifest reads its credentials
-from `jobs-secrets`; do not create a separate `postgres-credentials` Secret.
-
-Create a ConfigMap from the repository migrations, then apply the PostgreSQL
-Service and StatefulSet:
+Optional overrides:
 
 ```sh
-kubectl create configmap postgres-init \
-  --from-file=db/migrations \
-  --dry-run=client -o yaml | kubectl apply -f -
-kubectl apply -f k8s/postgres.yaml
-kubectl rollout status statefulset/postgres
-kubectl get statefulset,pod,service,pvc
+MONITORING_ENABLED=false pnpm k8s:up              # skip Prometheus stack
+MINIKUBE_CPUS=4 MINIKUBE_MEMORY=6144 pnpm k8s:up  # increase cluster resources
+pnpm k8s:secrets                                  # refresh jobs-secrets after .env edits
+pnpm k8s:down                                     # delete the Minikube cluster
 ```
 
-The StatefulSet owns a `ReadWriteOnce` 1 GiB volume claim, retained when its pod
-is deleted and reattached to the replacement pod. The image runs the SQL files
-from `db/migrations` on first initialization of an empty volume. The headless
-Service gives the database the stable in-cluster address
-`postgres-0.postgres-headless` (in the same namespace); the regular `postgres`
-Service provides the `postgres:5432` address for clients in the cluster.
-
-### RabbitMQ with persistent storage
-
-From the repository root, initialize the `jobs` Minikube profile and deploy RabbitMQ:
+Access services locally via port-forward:
 
 ```sh
-pnpm k8s:up
-kubectl --context jobs apply -f k8s/rabbitmq.yaml
-kubectl --context jobs rollout status statefulset/rabbitmq --timeout=6m
-kubectl --context jobs get pvc rabbitmq-data-rabbitmq-0
-```
-
-The `rabbitmq` ClusterIP Service provides `rabbitmq:5672` to API and worker pods
-in the same namespace, matching `jobs-config`. The StatefulSet uses the
-`rabbitmq-headless` Service for pod DNS and keeps the broker name
-`rabbit@rabbitmq-0` across pod replacements. It reattaches the 1 GiB
-`ReadWriteOnce` claim at `/var/lib/rabbitmq`. The claim uses the default
-StorageClass. This deployment runs a single broker.
-
-The broker initializes its user from `RABBITMQ_USER` and `RABBITMQ_PASSWORD` in
-`jobs-secrets`. Once the volume is initialized, changing the Secret alone does
-not rotate the stored broker credentials.
-
-Forward the management port to localhost:
-
-```sh
-kubectl --context jobs port-forward svc/rabbitmq 15672:15672
-```
-
-Open `http://127.0.0.1:15672` and sign in using the RabbitMQ credentials from
-`.env`. After a pod replacement, start the port-forward again.
-
-### Config and secrets
-
-Hosts and ports are in `k8s/configmap.yaml`. \
-Credentials: come from `.env` in the
-`jobs-secrets` Secret. \
-`pnpm k8s:up` applies both.
-
-`k8s/worker.yaml` and `k8s/api.yaml` inject endpoints with `configMapKeyRef`
-and credentials with `secretKeyRef`. Both services build `DATABASE_URL` and
-`RABBITMQ_URL` from these values and percent-encode the credentials.
-
-### Deploy the API
-
-Build the existing distroless API image and load it into the `jobs` Minikube
-profile. Ensure the `postgres` and `rabbitmq` Services, `jobs-config`
-ConfigMap, and `jobs-secrets` Secret are available before applying the API:
-
-```sh
-docker build -f apps/api/Dockerfile -t jobs-api:local .
-minikube -p jobs image load jobs-api:local
-kubectl --context jobs apply -f k8s/api.yaml
-kubectl --context jobs rollout status deployment/api
-kubectl --context jobs port-forward service/api 8080:3000
-```
-
-### Deploy the worker
-
-Build the distroless worker image and load it into the `jobs` Minikube profile.
-Ensure the `postgres` and `rabbitmq` Services, `jobs-config` ConfigMap, and
-`jobs-secrets` Secret are available before applying the worker Deployment (3
-replicas):
-
-```sh
-docker build -f apps/worker/Dockerfile -t jobs-worker:local .
-minikube -p jobs image load jobs-worker:local
-kubectl --context jobs apply -f k8s/worker.yaml
-kubectl --context jobs rollout status deployment/worker
-kubectl --context jobs get pods -l app=worker
+kubectl --context jobs -n jobs port-forward svc/api 8080:3000
+kubectl --context jobs -n jobs port-forward svc/rabbitmq 15672:15672
+kubectl --context jobs -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090:9090
 ```
 
 > [!NOTE]
-> A Kubernetes Secret is only base64-encoded, not encrypted. This setup is for local minikube.
+> `/metrics` on both the API and worker is served on a dedicated internal port (`METRICS_PORT=9100`), never on the public API port (`3000`). Credentials are loaded directly from `.env` into a Kubernetes `Secret` so they are never written to Terraform state. A Kubernetes `Secret` is base64-encoded, not encrypted; this setup is for local Minikube.
 
 ### Helm chart
 

@@ -2,6 +2,7 @@ import process from "node:process";
 import { pathToFileURL } from "node:url";
 import { buildDatabaseUrl, buildRabbitMqUrl } from "@jobs/shared";
 import { processCsvStatsJob } from "./csv-stats.js";
+import { parseMetricsPort } from "./metrics.js";
 import { MissingJobHandlerError, runWorker, WorkerShutdownError } from "./worker.js";
 
 export { SHARED_PACKAGE_NAME } from "@jobs/shared";
@@ -35,6 +36,15 @@ export async function main(): Promise<void> {
     return;
   }
 
+  let metricsPort: number | undefined;
+  try {
+    metricsPort = parseMetricsPort(process.env.METRICS_PORT);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : "Invalid METRICS_PORT");
+    process.exitCode = 1;
+    return;
+  }
+
   const shutdown = new AbortController();
   const onSignal = () => shutdown.abort();
   process.once("SIGINT", onSignal);
@@ -47,6 +57,7 @@ export async function main(): Promise<void> {
       signal: shutdown.signal,
       handlers: { csv_stats: processCsvStatsJob },
       shutdownTimeoutMs: timeout === undefined ? undefined : Number(timeout),
+      metricsPort,
     });
   } catch (error) {
     console.error(
