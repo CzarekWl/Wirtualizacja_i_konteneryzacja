@@ -7,9 +7,9 @@ resource "kubernetes_namespace_v1" "jobs" {
     }
   }
 
-  # Deleting a namespace removes everything in it, including resources Terraform
-  # does not manage. Remove this block deliberately to destroy or rename.
-  lifecycle {
-    prevent_destroy = true
-  }
+  # To prevent accidental namespace deletion, uncomment this lifecycle block.
+  # Terraform destroy will then fail until the block is removed again.
+  # lifecycle {
+  #   prevent_destroy = true
+  # }
 }

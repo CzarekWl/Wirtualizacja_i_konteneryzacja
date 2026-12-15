@@ -1,8 +1,14 @@
 resource "helm_release" "jobs" {
-  name      = "jobs"
-  chart     = "${path.module}/../helm/jobs"
-  namespace = kubernetes_namespace_v1.jobs.metadata[0].name
-  wait      = true
+  name             = var.release_name
+  chart            = "../helm/jobs"
+  namespace        = kubernetes_namespace_v1.jobs.metadata[0].name
+  create_namespace = false
+  wait             = true
+
+  set = [{
+    name  = "worker.replicaCount"
+    value = tostring(var.worker_replicas)
+  }]
 
   values = [
     yamlencode({
@@ -12,5 +18,8 @@ resource "helm_release" "jobs" {
     })
   ]
 
-  depends_on = [helm_release.kube_prometheus_stack]
+  depends_on = [
+    kubernetes_namespace_v1.jobs,
+    helm_release.kube_prometheus_stack,
+  ]
 }
