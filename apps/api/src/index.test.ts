@@ -1,8 +1,9 @@
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { JobMessage } from "@jobs/shared";
+import { JobMessage, startMetricsServer } from "@jobs/shared";
 import { createApp } from "./app.js";
+import { createApiMetrics } from "./metrics.js";
 
 interface TestClient {
   query(statement: string): Promise<unknown>;
@@ -29,6 +30,7 @@ async function withTemporaryServer(
 describe("API endpoints", () => {
   let server: Server;
   let baseUrl: string;
+  const metrics = createApiMetrics();
   const query = vi.fn<(statement: string) => Promise<unknown>>();
   const insertJob =
     vi.fn<
@@ -65,7 +67,11 @@ describe("API endpoints", () => {
   }
 
   beforeAll(async () => {
-    const app = createApp({ connect, query: insertJob }, { publish, close: vi.fn(async () => {}) });
+    const app = createApp(
+      { connect, query: insertJob },
+      { publish, close: vi.fn(async () => {}) },
+      metrics,
+    );
     app.set("env", "production");
     server = app.listen(0, "127.0.0.1");
     await new Promise<void>((resolve) => server.once("listening", resolve));
@@ -486,5 +492,35 @@ describe("API endpoints", () => {
     expect(response.status).toBe(404);
     expect(response.headers.get("content-type")).toContain("application/json");
     expect(await response.json()).toEqual({ error: "Not found" });
+  });
+
+  it("does not expose /metrics on the public API and records metrics on the internal server", async () => {
+    await postJob(sumJob);
+    const publicMetrics = await fetch(`${baseUrl}/metrics`);
+    expect(publicMetrics.status).toBe(404);
+
+    const metricsServer = await startMetricsServer(0, metrics.register);
+    const { port } = metricsServer.address() as AddressInfo;
+
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/metrics`);
+      const body = await response.text();
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain("text/plain");
+      expect(body).toContain("process_cpu_");
+      expect(body).toContain('http_requests_total{method="POST",route="/jobs",status_code="202"}');
+      expect(body).toContain(
+        'http_request_duration_seconds_count{method="POST",route="/jobs",status_code="202"}',
+      );
+      expect(body).toContain('jobs_published_total{type="sum"}');
+
+      const notFound = await fetch(`http://127.0.0.1:${port}/health`);
+      expect(notFound.status).toBe(404);
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        metricsServer.close((error) => (error ? reject(error) : resolve()));
+      });
+    }
   });
 });

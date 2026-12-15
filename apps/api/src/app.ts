@@ -1,5 +1,6 @@
 import { JobId, JobMessage, JobRequest, type JobMessage as JobMessageType } from "@jobs/shared";
 import express, { type ErrorRequestHandler, type Express } from "express";
+import { createApiMetrics, type ApiMetrics } from "./metrics.js";
 import type { JobPublisher } from "./rabbitmq.js";
 
 interface ReadinessClient {
@@ -70,9 +71,29 @@ const handleError: ErrorRequestHandler = (error: unknown, request, response, nex
 
 type Publisher = JobPublisher | ((message: JobMessageType) => Promise<void>);
 
-export function createApp(pool: DatabasePool, publisher?: Publisher): Express {
+export function createApp(
+  pool: DatabasePool,
+  publisher?: Publisher,
+  metrics: ApiMetrics = createApiMetrics(),
+): Express {
   const app: Express = express();
   const publish = typeof publisher === "function" ? publisher : publisher?.publish.bind(publisher);
+  const { httpRequestsTotal, httpRequestDurationSeconds, jobsPublishedTotal } = metrics;
+
+  app.use((request, response, next) => {
+    const start = process.hrtime.bigint();
+    response.on("finish", () => {
+      const route = (request.route as { path?: unknown } | undefined)?.path;
+      const labels = {
+        method: request.method,
+        route: typeof route === "string" ? route : "unmatched",
+        status_code: String(response.statusCode),
+      };
+      httpRequestsTotal.inc(labels);
+      httpRequestDurationSeconds.observe(labels, Number(process.hrtime.bigint() - start) / 1e9);
+    });
+    next();
+  });
 
   app.post(
     "/jobs",
@@ -100,6 +121,7 @@ export function createApp(pool: DatabasePool, publisher?: Publisher): Express {
           });
           try {
             await publish(message);
+            jobsPublishedTotal.inc({ type: job.data.type });
           } catch (error) {
             await pool.query(
               "UPDATE jobs SET status = 'failed', error = $2, finished_at = now() WHERE id = $1 AND status = 'pending'",

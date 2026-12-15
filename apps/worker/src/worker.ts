@@ -1,8 +1,10 @@
 import { declareQueues, failPendingPublishes, JobMessage, publishJob, QUEUES } from "@jobs/shared";
 import { connect, type ChannelModel, type ConfirmChannel, type ConsumeMessage } from "amqplib";
 import { randomUUID } from "node:crypto";
+import type { Server } from "node:http";
 import { Pool } from "pg";
 import type { CsvStatsResult } from "./csv-stats.js";
+import { createWorkerMetrics, startMetricsServer, type WorkerMetrics } from "./metrics.js";
 
 const MAX_JOB_ATTEMPTS = 3;
 const JOB_LEASE_DURATION_MS = 5 * 60_000;
@@ -24,6 +26,8 @@ interface WorkerOptions {
   signal: AbortSignal;
   handlers?: JobHandlers;
   shutdownTimeoutMs?: number;
+  metricsPort?: number;
+  metrics?: WorkerMetrics;
 }
 
 export class MissingJobHandlerError extends Error {
@@ -180,9 +184,10 @@ async function publishDeadLetter(
   pool: Pool,
   jobId: string,
   canSettle: () => boolean,
-): Promise<void> {
+  metrics?: WorkerMetrics,
+): Promise<boolean> {
   if (!canSettle()) {
-    return;
+    return false;
   }
   const claim = await claimDeadLetterLease(pool, jobId);
   if (!claim) {
@@ -191,14 +196,14 @@ async function publishDeadLetter(
       if (canSettle()) {
         channel.ack(message);
       }
-      return;
+      return false;
     }
     if (stored.status === "dead_letter_pending" || stored.status === "processing") {
       await deferMessage(channel, message, messageFromStoredJob(stored), canSettle);
     } else if (canSettle()) {
       channel.ack(message);
     }
-    return;
+    return false;
   }
 
   const deadLetter = messageFromStoredJob(claim.job);
@@ -213,7 +218,7 @@ async function publishDeadLetter(
       [jobId, claim.owner],
     );
     await deferMessage(channel, message, deadLetter, canSettle);
-    return;
+    return false;
   }
 
   const { rows } = await pool.query(
@@ -226,9 +231,12 @@ async function publishDeadLetter(
   if (rows.length === 0) {
     throw new Error(`Job ${jobId} could not be marked failed after dead-letter publication`);
   }
+  metrics?.jobsProcessed.inc({ type: claim.job.type, outcome: "dead_lettered" });
+  metrics?.jobDeadLetters.inc({ type: claim.job.type });
   if (canSettle()) {
     channel.ack(message);
   }
+  return true;
 }
 
 async function moveExhaustedJobToDeadLetterPending(pool: Pool, jobId: string): Promise<boolean> {
@@ -285,6 +293,7 @@ async function consumeJob(
   handlers: JobHandlers,
   cancelConsumer: (tag: string) => Promise<unknown>,
   canSettle: () => boolean,
+  metrics?: WorkerMetrics,
 ): Promise<void> {
   const parsed = parseJob(message);
   if (!parsed?.success) {
@@ -304,7 +313,7 @@ async function consumeJob(
   if (!processJob) {
     const stored = await readStoredJob(pool, job.jobId);
     if (stored?.status === "dead_letter_pending") {
-      await publishDeadLetter(channel, message, pool, job.jobId, canSettle);
+      await publishDeadLetter(channel, message, pool, job.jobId, canSettle, metrics);
       return;
     }
     // The unacknowledged delivery occupies the only prefetch slot until cancellation.
@@ -347,7 +356,7 @@ async function consumeJob(
         stored = await readStoredJob(pool, job.jobId);
       }
       if (stored?.status === "dead_letter_pending") {
-        await publishDeadLetter(channel, message, pool, job.jobId, canSettle);
+        await publishDeadLetter(channel, message, pool, job.jobId, canSettle, metrics);
       } else if (
         stored?.status === "processing" &&
         (stored.lease_active || stored.attempts < MAX_JOB_ATTEMPTS)
@@ -364,6 +373,7 @@ async function consumeJob(
 
   const { attempts: attempt, owner } = lease;
   const stopRenewal = startLeaseRenewal(pool, job.jobId, owner);
+  const startedAt = process.hrtime.bigint();
   let result: void | JobResult = undefined;
   let processingError: unknown;
   let processingFailed = false;
@@ -373,6 +383,7 @@ async function consumeJob(
     processingError = error;
     processingFailed = true;
   }
+  const durationSeconds = Number(process.hrtime.bigint() - startedAt) / 1e9;
   const renewal = await stopRenewal();
   if (renewal.lost) {
     await deferMessage(channel, message, job, canSettle);
@@ -397,6 +408,11 @@ async function consumeJob(
         await deferMessage(channel, message, job, canSettle);
         return;
       }
+      metrics?.jobsProcessed.inc({ type: job.type, outcome: "completed" });
+      metrics?.jobProcessingDuration.observe(
+        { type: job.type, outcome: "completed" },
+        durationSeconds,
+      );
       if (canSettle()) {
         channel.ack(message);
       }
@@ -432,6 +448,8 @@ async function consumeJob(
       return;
     }
     await publishJob(channel, QUEUES.RETRY, { ...job, attempt: attempt + 1 }, { mandatory: true });
+    metrics?.jobRetries.inc({ type: job.type });
+    metrics?.jobProcessingDuration.observe({ type: job.type, outcome: "retried" }, durationSeconds);
   } else {
     const { rows } = await pool.query(
       `UPDATE jobs
@@ -449,7 +467,12 @@ async function consumeJob(
     if (!canSettle()) {
       return;
     }
-    await publishDeadLetter(channel, message, pool, job.jobId, canSettle);
+    if (await publishDeadLetter(channel, message, pool, job.jobId, canSettle, metrics)) {
+      metrics?.jobProcessingDuration.observe(
+        { type: job.type, outcome: "dead_lettered" },
+        durationSeconds,
+      );
+    }
     return;
   }
 
@@ -464,6 +487,8 @@ export async function runWorker({
   signal,
   handlers = {},
   shutdownTimeoutMs = DEFAULT_SHUTDOWN_TIMEOUT_MS,
+  metricsPort,
+  metrics = createWorkerMetrics(),
 }: WorkerOptions): Promise<void> {
   if (!databaseUrl || !rabbitMqUrl) {
     throw new Error("DATABASE_URL and RabbitMQ credentials are required");
@@ -488,6 +513,7 @@ export async function runWorker({
   };
   const onDatabaseError = () => fail(new Error("PostgreSQL connection error"));
   let connection: ChannelModel | undefined;
+  let metricsServer: Server | undefined;
   let connectionClosed = false;
   let channelClosed = false;
   let activeJob: Promise<void> | undefined;
@@ -500,6 +526,11 @@ export async function runWorker({
   try {
     if (signal.aborted) {
       return;
+    }
+    if (metricsPort !== undefined) {
+      metricsServer = await startMetricsServer(metricsPort, metrics.register, () =>
+        fail(new Error("Metrics server error")),
+      );
     }
     await pool.query("SELECT 1");
     if (signal.aborted) {
@@ -556,6 +587,7 @@ export async function runWorker({
             handlers,
             cancelConsumer,
             () => settling && !channelClosed && !connectionClosed,
+            metrics,
           ).catch((error: unknown) => {
             fail(
               error instanceof MissingJobHandlerError
@@ -604,7 +636,13 @@ export async function runWorker({
       }
     };
     const closeResources = async () => {
-      const results = await Promise.allSettled([closeBroker(), pool.end()]);
+      const closeMetrics = () =>
+        metricsServer
+          ? new Promise<void>((resolve, reject) => {
+              metricsServer?.close((error) => (error ? reject(error) : resolve()));
+            })
+          : Promise.resolve();
+      const results = await Promise.allSettled([closeBroker(), pool.end(), closeMetrics()]);
       for (const result of results) {
         if (result.status === "rejected") {
           throw result.reason;
