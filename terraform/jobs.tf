@@ -13,7 +13,8 @@ resource "helm_release" "jobs" {
   values = [
     yamlencode({
       monitoring = {
-        enabled = var.monitoring_enabled
+        enabled        = var.monitoring_enabled
+        scrapeInterval = "5s"
       }
     })
   ]
