@@ -262,6 +262,105 @@ kubectl --context jobs -n monitoring port-forward svc/kube-prometheus-stack-prom
 > [!NOTE]
 > `/metrics` on both the API and worker is served on a dedicated internal port (`METRICS_PORT=9100`), never on the public API port (`3000`). Credentials are loaded from `.env` into `jobs-secrets` (base64-encoded, not encrypted; local Minikube only) so they are never written to Terraform state. PostgreSQL and RabbitMQ initialize their stored passwords only once on an empty volume, and pods read `secretKeyRef` only at startup — to change credentials locally, recreate the cluster with `pnpm k8s:down && pnpm k8s:up`.
 
+### Load testing with k6 (OBS-2)
+
+Use a dedicated local test environment. Follow the quick start above to prepare
+`.env`. From the repository root, start the stack and leave the forward running:
+
+```sh
+pnpm k8s:up
+kubectl --context jobs -n jobs port-forward svc/api 3000:3000
+```
+
+In another terminal, run one of these commands:
+
+```sh
+pnpm k8s:load
+RATE=2 DURATION=10s BASE_URL=http://127.0.0.1:3000 pnpm k8s:load
+```
+
+Docker reads [jobs.js](./loadtest/jobs.js) through stdin into the official
+`grafana/k6:1.0.0` image and removes the test container on exit. No local k6
+installation is needed. Host networking shares loopback with a native Linux
+Docker host. On WSL, run kubectl and Docker in the same Linux environment
+with a local daemon. For Docker Desktop, enable host networking and run the
+forward on the Docker Desktop host if WSL loopback is separate. Keep the
+forward local. A remote Docker daemon has its own localhost.
+
+- `BASE_URL` defaults to `http://localhost:3000`. Use `http://localhost:8080`
+  for the quick start's 8080 forward. The script appends `/jobs`.
+- `RATE` is the steady rate in requests per second (integer 1–50, default 5).
+- `DURATION` is the entire schedule (whole seconds or minutes, 10s–600s,
+  default 1m). Warm up linearly from zero to RATE for 20%, hold RATE for
+  50%, rise to twice RATE for 10% and hold that peak for 10%, then ramp
+  down to zero for the final 10%. Allow up to 6s more for in-flight requests.
+
+Expect approximately `1.05 × RATE × seconds` submissions (315 by default).
+Each iteration sends one POST with a 5s timeout and no redirects. Four in
+five jobs use the demo's sum pair and every fifth uses CSV with a value column.
+Save the printed `Load run ID` (timestamp in milliseconds). Avoid simultaneous
+starts because the ID identifies the test data.
+
+A passing run requires less than 1% HTTP failures (only 202 is expected),
+over 99% successful status checks, p95 HTTP latency below one second and
+zero dropped iterations. Drops mean the fixed pool of twice RATE virtual
+users could not sustain the schedule. Port forwarding contributes to latency.
+Compare `checks_succeeded` with completed rows after draining. HTTP 202
+confirms acceptance only. A timeout can also leave a job in the system.
+
+#### Verify delivery and clean up
+
+Before starting k6, forward the management UI in a separate terminal:
+
+```sh
+kubectl --context jobs -n jobs port-forward svc/rabbitmq 15672:15672
+```
+
+Sign in at <http://localhost:15672> with your local RabbitMQ credentials.
+Open **Queues → jobs** and watch publish, delivery and acknowledgement rates
+during the run. Ready and unacknowledged counts can rise briefly or stay near
+zero when consumers keep up. Check `jobs.retry` and `jobs.dead` for failures.
+
+Open psql and enter the printed numeric run ID when prompted:
+
+```sh
+kubectl --context jobs -n jobs exec -it postgres-0 -- sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+```
+
+```sql
+\prompt 'Load run ID: ' run
+CREATE TEMP VIEW load_jobs AS
+SELECT * FROM jobs
+WHERE (type = 'sum' AND payload = jsonb_build_object(
+  'numbers', jsonb_build_array(:'run'::bigint, :'run'::bigint + 1000)))
+OR (type = 'csv_stats' AND payload = jsonb_build_object(
+  'csv', format(E'label,value\nk6-%s,10\nb,20\nc,30\n', :'run'::bigint)));
+SELECT type, status, count(*) FROM load_jobs GROUP BY type, status;
+\watch 2
+```
+
+Watch completed counts grow. Stop the watch with Ctrl+C. Inspect results in
+the same session. Expect sum = twice the ID plus 1000 and CSV count 3, sum 60.
+
+```sql
+SELECT type, status, result, error, count(*) FROM load_jobs
+GROUP BY type, status, result, error;
+```
+
+After k6 exits and queues drain, investigate missing, failed or unfinished
+jobs before cleanup. Verify the ID and counts first. Optionally remove only
+completed rows through the filtered view in the same session:
+
+```sql
+BEGIN;
+DELETE FROM load_jobs WHERE status = 'completed';
+```
+
+Check the deleted count, then run `COMMIT;` if correct or `ROLLBACK;` otherwise.
+Exit with `\q`. Never purge shared queues. Stop both forwards with Ctrl+C and
+run `minikube stop -p jobs` to preserve data. `pnpm k8s:down` deletes the
+cluster and can destroy persistent data.
+
 ### Helm chart
 
 The chart in `helm/jobs` packages the application and its Kubernetes
