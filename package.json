@@ -22,6 +22,7 @@
     "test:coverage": "vitest run --coverage",
     "test:e2e": "pnpm --filter @jobs/shared build && vitest run --config vitest.e2e.config.ts",
     "k8s:up": "bash scripts/minikube-up.sh",
+    "k8s:load": "docker run --rm -i --network host -e RATE -e DURATION -e BASE_URL grafana/k6:1.0.0 run - < loadtest/jobs.js",
     "k8s:down": "minikube delete -p jobs",
     "k8s:secrets": "bash scripts/k8s-secrets.sh",
     "audit:ci": "pnpm audit --audit-level=high --ignore-registry-errors"
