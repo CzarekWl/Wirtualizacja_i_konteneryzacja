@@ -44,9 +44,20 @@ export const options = {
   },
 };
 
-http.setResponseCallback(http.expectedStatuses(202));
+http.setResponseCallback(http.expectedStatuses(200, 202));
 
 export function setup() {
+  const health = http.get(`${baseUrl}/health`, {
+    redirects: 0,
+    timeout: "3s",
+  });
+
+  if (health.status !== 200) {
+    throw new Error(
+      `API health check failed: expected 200, got ${health.status} at ${baseUrl}/health`,
+    );
+  }
+
   const run = Date.now();
   console.log(`Load run ID: ${run}`);
   return run;
