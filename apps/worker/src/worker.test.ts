@@ -286,6 +286,8 @@ describe("worker", () => {
   it.each([
     { numbers: [10, 20, 30], sum: 60 },
     { numbers: [-4, 2.5, 1.5], sum: 0 },
+    { numbers: [42], sum: 42 },
+    { numbers: [-10, 0, 10], sum: 0 },
   ])("processes sum jobs with $numbers", ({ numbers, sum }) => {
     expect(processSumJob({ ...sumJob, payload: { numbers } })).toEqual({ sum });
   });
@@ -477,8 +479,10 @@ describe("worker", () => {
   it.each([{ numbers: [] }, { numbers: [10, "20"] }])(
     "rejects sum jobs with invalid numbers %j without requeueing",
     async ({ numbers }) => {
-      const { start, receive, shutdown, channel } = fixture();
-      const running = start();
+      const { start, receive, shutdown, channel, pool } = fixture();
+      const sum = vi.fn();
+      const csvStats = vi.fn();
+      const running = start({ sum, csv_stats: csvStats });
       const message = delivery(JSON.stringify({ ...sumJob, payload: { numbers } }));
       (await receive)(message);
 
@@ -486,10 +490,47 @@ describe("worker", () => {
       expect(channel.ack).not.toHaveBeenCalled();
       expect(channel.cancel).not.toHaveBeenCalled();
       expect(console.warn).toHaveBeenCalledExactlyOnceWith("Rejecting invalid job message");
+      expect(sum).not.toHaveBeenCalled();
+      expect(csvStats).not.toHaveBeenCalled();
+      expect(pool.query).toHaveBeenCalledExactlyOnceWith("SELECT 1");
       shutdown.abort();
       await running;
     },
   );
+
+  it.each([
+    ["sum payload missing numbers", { ...sumJob, payload: {} }],
+    ["sum payload has wrong type", { ...sumJob, payload: { numbers: "10,20" } }],
+    ["csv_stats payload missing csv", { ...csvStatsJob, payload: {} }],
+    ["csv_stats payload has wrong type", { ...csvStatsJob, payload: { csv: 123 } }],
+    [
+      "job type missing",
+      Object.fromEntries(Object.entries(sumJob).filter(([key]) => key !== "type")),
+    ],
+    ["job type unsupported", { ...sumJob, type: "unknown" }],
+    [
+      "jobId missing",
+      Object.fromEntries(Object.entries(sumJob).filter(([key]) => key !== "jobId")),
+    ],
+    ["jobId invalid", { ...sumJob, jobId: "not-a-uuid" }],
+    ["version invalid", { ...sumJob, version: 2 }],
+    ["attempt invalid", { ...sumJob, attempt: 0 }],
+  ])("rejects %s before invoking a handler", async (_description, invalidJob) => {
+    const { start, receive, shutdown, channel, pool } = fixture();
+    const sum = vi.fn();
+    const csvStats = vi.fn();
+    const running = start({ sum, csv_stats: csvStats });
+    const message = delivery(JSON.stringify(invalidJob));
+    (await receive)(message);
+
+    expect(channel.nack).toHaveBeenCalledExactlyOnceWith(message, false, false);
+    expect(channel.ack).not.toHaveBeenCalled();
+    expect(sum).not.toHaveBeenCalled();
+    expect(csvStats).not.toHaveBeenCalled();
+    expect(pool.query).toHaveBeenCalledExactlyOnceWith("SELECT 1");
+    shutdown.abort();
+    await running;
+  });
 
   it("processes sum jobs with the built-in handler", async () => {
     const { start, receive, shutdown, channel, state } = fixture();
