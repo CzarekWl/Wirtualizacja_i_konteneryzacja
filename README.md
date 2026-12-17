@@ -227,17 +227,17 @@ flowchart LR
   Worker -->|SQL :5432| PG
 
   subgraph Monitoring["monitoring namespace (kube-prometheus-stack)"]
-    Prom["Prometheus"]
+    Grafana["Grafana"] --> Prom["Prometheus"]
   end
 
   Prom -. "PodMonitor :9100/metrics" .-> API
   Prom -. "PodMonitor :9100/metrics" .-> Worker
-  Prom -. "ServiceMonitor :15692/metrics" .-> RMQ
+  Prom -. "ServiceMonitor :15692/metrics/per-object" .-> RMQ
 ```
 
 ### Quick start (one command)
 
-Make sure `.env` exists (`cp .env.example .env` and fill in credentials), then start the entire local Kubernetes stack (Minikube, local Docker images, `jobs-secrets`, Prometheus via `kube-prometheus-stack`, and the `helm/jobs` release managed by Terraform):
+Make sure `.env` exists (`cp .env.example .env` and fill in credentials), then start the entire local Kubernetes stack (Minikube, local Docker images, `jobs-secrets`, Prometheus and Grafana via `kube-prometheus-stack`, and the `helm/jobs` release managed by Terraform):
 
 ```sh
 pnpm k8s:up
@@ -261,6 +261,34 @@ kubectl --context jobs -n monitoring port-forward svc/kube-prometheus-stack-prom
 
 > [!NOTE]
 > `/metrics` on both the API and worker is served on a dedicated internal port (`METRICS_PORT=9100`), never on the public API port (`3000`). Credentials are loaded from `.env` into `jobs-secrets` (base64-encoded, not encrypted; local Minikube only) so they are never written to Terraform state. PostgreSQL and RabbitMQ initialize their stored passwords only once on an empty volume, and pods read `secretKeyRef` only at startup — to change credentials locally, recreate the cluster with `pnpm k8s:down && pnpm k8s:up`.
+
+### Live Grafana dashboard (OBS-3)
+
+1. Run `pnpm k8s:up` with monitoring enabled (the default). Terraform provisions
+   [Jobs live](./monitoring/dashboards/jobs.json) through the `jobs-dashboard`
+   ConfigMap in `monitoring`. Grafana's sidecar watches for `grafana_dashboard=1`.
+2. Run `pnpm k8s:monitoring` to open [Prometheus](http://127.0.0.1:9090).
+   Check **Status → Target health** for API, worker and RabbitMQ scrapes.
+   This forward is optional for Grafana, which queries Prometheus in-cluster.
+3. In a separate terminal, run `pnpm k8s:grafana`. Open the printed
+   [dashboard URL](http://127.0.0.1:3001/d/jobs-live/jobs-live) and sign in
+   with the credentials read from the Grafana Secret. Keep terminal output
+   private. Both commands honor `K8S_CONTEXT` and `MONITORING_NAMESPACE`.
+   Set `GRAFANA_PORT` to override port 3001.
+4. Keep `kubectl --context jobs -n jobs port-forward svc/api 8080:3000`
+   running in another terminal. Run `BASE_URL=http://127.0.0.1:8080 RATE=25 pnpm k8s:load`
+   in a dedicated test environment. This writes real jobs to PostgreSQL.
+5. Watch the top row over the last 15 minutes with 5-second refresh.
+   Rates use a 20-second window and need at least two samples. The queue
+   includes ready and unacknowledged messages. Fast workers can drain it
+   between scrapes. Increase RATE up to 50 if needed to generate more
+   noticeable queue activity. Monitor queue depth and
+   completed jobs/s to observe how the system responds
+   to increased load. Stop the forwards with Ctrl+C.
+
+API panels exclude health checks. Errors count failed processing attempts
+recorded as retried or dead-lettered. The dead-letter panels distinguish
+the rate of new dead letters from the current `jobs.dead` backlog.
 
 ### Load testing with k6 (OBS-2)
 

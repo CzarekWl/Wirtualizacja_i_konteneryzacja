@@ -41,6 +41,7 @@ spec:
       {{- include "jobs.selectorLabels" (dict "component" "rabbitmq") | nindent 6 }}
   endpoints:
     - port: metrics
-      path: /metrics
+      # Keep queue labels for jobs, jobs.retry and jobs.dead.
+      path: /metrics/per-object
       interval: {{ .Values.monitoring.scrapeInterval }}
 {{- end }}
