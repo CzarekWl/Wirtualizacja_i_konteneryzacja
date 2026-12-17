@@ -37,7 +37,7 @@
         {
           "refId": "A",
           "legendFormat": "Requests",
-          "expr": "sum(rate(http_requests_total{namespace=\"${namespace}\",container=\"api\",route!~\"/health.*\"}[20s]))",
+          "expr": "sum(rate(http_requests_total{namespace=\"${namespace}\",container=\"api\",route!~\"/health.*\"}[20s])) or (0 * max(up{namespace=\"${namespace}\",container=\"api\"}))",
           "interval": "5s",
           "datasource": {
             "type": "prometheus",
@@ -133,7 +133,7 @@
         {
           "refId": "B",
           "legendFormat": "Published",
-          "expr": "sum(rate(jobs_published_total{namespace=\"${namespace}\",container=\"api\"}[20s]))",
+          "expr": "sum(rate(jobs_published_total{namespace=\"${namespace}\",container=\"api\"}[20s])) or (0 * max(up{namespace=\"${namespace}\",container=\"api\"}))",
           "interval": "5s",
           "datasource": {
             "type": "prometheus",
@@ -437,7 +437,7 @@
         {
           "refId": "A",
           "legendFormat": "{{pod}}",
-          "expr": "sum by (pod) (rate(container_cpu_usage_seconds_total{namespace=\"${namespace}\",container=\"worker\",metrics_path=\"/metrics/cadvisor\"}[1m]))",
+          "expr": "sum by (pod) (rate(container_cpu_usage_seconds_total{namespace=\"${namespace}\",container=\"worker\",metrics_path=\"/metrics/cadvisor\"}[2m]))",
           "interval": "5s",
           "datasource": {
             "type": "prometheus",
