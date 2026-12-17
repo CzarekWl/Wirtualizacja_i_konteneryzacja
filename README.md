@@ -281,9 +281,10 @@ kubectl --context jobs -n monitoring port-forward svc/kube-prometheus-stack-prom
 5. Watch the top row over the last 15 minutes with 5-second refresh.
    Rates use a 20-second window and need at least two samples. The queue
    includes ready and unacknowledged messages. Fast workers can drain it
-   between scrapes. Increase RATE up to 50 if needed. Capture the queue
-   spike and rising completed jobs/s together for the PR.
-   Stop the forwards with Ctrl+C.
+   between scrapes. Increase RATE up to 50 if needed to generate more
+   noticeable queue activity. Monitor queue depth and
+   completed jobs/s to observe how the system responds
+   to increased load. Stop the forwards with Ctrl+C.
 
 API panels exclude health checks. Errors count failed processing attempts
 recorded as retried or dead-lettered. The dead-letter panels distinguish
