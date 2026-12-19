@@ -315,6 +315,7 @@ kubectl --context jobs -n jobs get pods -l app=worker -o wide
 kubectl --context jobs -n jobs get events --sort-by=.metadata.creationTimestamp
 kubectl --context jobs -n jobs logs -l app=worker --prefix --tail=100
 ```
+
 ### Worker parallelism (TEST-3)
 
 Use a dedicated Minikube environment with the prerequisites above, Node.js
