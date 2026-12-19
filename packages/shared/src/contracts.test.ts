@@ -10,6 +10,12 @@ describe("SumPayload validation", () => {
     expect(SumPayload.safeParse({ numbers: [] }).success).toBe(false);
     expect(SumPayload.safeParse({ numbers: [Number.POSITIVE_INFINITY] }).success).toBe(false);
   });
+
+  it("rejects missing arrays and non-numeric values", () => {
+    expect(SumPayload.safeParse({}).success).toBe(false);
+    expect(SumPayload.safeParse({ numbers: "1,2" }).success).toBe(false);
+    expect(SumPayload.safeParse({ numbers: [1, "2"] }).success).toBe(false);
+  });
 });
 
 describe("CsvPayload validation", () => {
@@ -20,6 +26,12 @@ describe("CsvPayload validation", () => {
   it("rejects CSV containing NUL characters or malformed Unicode", () => {
     expect(CsvPayload.safeParse({ csv: "name\nA\u0000B" }).success).toBe(false);
     expect(CsvPayload.safeParse({ csv: "name\n\uD83D" }).success).toBe(false);
+  });
+
+  it("rejects missing, empty, and non-string CSV values", () => {
+    expect(CsvPayload.safeParse({}).success).toBe(false);
+    expect(CsvPayload.safeParse({ csv: "" }).success).toBe(false);
+    expect(CsvPayload.safeParse({ csv: 123 }).success).toBe(false);
   });
 });
 
