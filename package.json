@@ -27,8 +27,14 @@
     "k8s:grafana": "bash scripts/monitoring.sh grafana",
     "k8s:parallelism": "node scripts/k8s-verify-parallelism.ts",
     "k8s:load": "docker run --rm -i --network host -e RATE -e DURATION -e BASE_URL grafana/k6:1.0.0 run - < loadtest/jobs.js",
-    "k8s:down": "minikube delete -p jobs",
-    "k8s:secrets": "bash scripts/k8s-secrets.sh",
+    "k8s:down": "bash scripts/minikube-down.sh",
+    "openbao:tls": "bash scripts/openbao-tls.sh",
+    "openbao:init": "bash scripts/openbao-init.sh",
+    "openbao:unseal": "bash scripts/openbao-unseal.sh",
+    "openbao:configure": "bash scripts/openbao-configure.sh",
+    "openbao:secrets": "bash scripts/openbao-put-secrets.sh",
+    "openbao:snapshot": "bash scripts/openbao-snapshot.sh",
+    "openbao:rotate": "bash scripts/openbao-rotate.sh",
     "audit:ci": "pnpm audit --audit-level=high --ignore-registry-errors"
   },
   "devDependencies": {

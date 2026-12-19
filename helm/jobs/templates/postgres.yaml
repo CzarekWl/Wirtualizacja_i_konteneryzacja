@@ -44,10 +44,26 @@ spec:
       {{- include "jobs.selectorLabels" (dict "component" "postgres") | nindent 6 }}
   template:
     metadata:
+      annotations:
+        {{- include "jobs.openbaoCommonAnnotations" (dict "root" . "role" .Values.openbao.roles.postgres "runAsUser" "70" "runAsGroup" "70") | nindent 8 }}
+        vault.hashicorp.com/agent-inject-secret-postgres-user: {{ .Values.openbao.secrets.postgresPath | quote }}
+        vault.hashicorp.com/agent-inject-perms-postgres-user: "0400"
+        vault.hashicorp.com/error-on-missing-key-postgres-user: "true"
+        vault.hashicorp.com/agent-inject-template-postgres-user: {{ printf "{{- with secret %q -}}{{- .Data.data.username -}}{{- end -}}" .Values.openbao.secrets.postgresPath | quote }}
+        vault.hashicorp.com/agent-inject-secret-postgres-password: {{ .Values.openbao.secrets.postgresPath | quote }}
+        vault.hashicorp.com/agent-inject-perms-postgres-password: "0400"
+        vault.hashicorp.com/error-on-missing-key-postgres-password: "true"
+        vault.hashicorp.com/agent-inject-template-postgres-password: {{ printf "{{- with secret %q -}}{{- .Data.data.password -}}{{- end -}}" .Values.openbao.secrets.postgresPath | quote }}
+        vault.hashicorp.com/agent-inject-secret-postgres-db: {{ .Values.openbao.secrets.postgresPath | quote }}
+        vault.hashicorp.com/agent-inject-perms-postgres-db: "0400"
+        vault.hashicorp.com/error-on-missing-key-postgres-db: "true"
+        vault.hashicorp.com/agent-inject-template-postgres-db: {{ printf "{{- with secret %q -}}{{- .Data.data.database -}}{{- end -}}" .Values.openbao.secrets.postgresPath | quote }}
       labels:
         {{- include "jobs.selectorLabels" (dict "component" "postgres") | nindent 8 }}
         {{- include "jobs.labels" . | nindent 8 }}
     spec:
+      serviceAccountName: {{ .Values.openbao.roles.postgres }}
+      automountServiceAccountToken: false
       containers:
         - name: postgres
           image: "{{ .Values.postgres.image.repository }}:{{ .Values.postgres.image.tag }}"
@@ -57,21 +73,12 @@ spec:
               containerPort: 5432
               protocol: TCP
           env:
-            - name: POSTGRES_USER
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: POSTGRES_USER
-            - name: POSTGRES_DB
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: POSTGRES_DB
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_USER_FILE
+              value: /vault/secrets/postgres-user
+            - name: POSTGRES_DB_FILE
+              value: /vault/secrets/postgres-db
+            - name: POSTGRES_PASSWORD_FILE
+              value: /vault/secrets/postgres-password
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata
           resources:
@@ -81,7 +88,7 @@ spec:
               command:
                 - sh
                 - -c
-                - 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+                - 'pg_isready -h 127.0.0.1 -U "$(cat "$POSTGRES_USER_FILE")" -d "$(cat "$POSTGRES_DB_FILE")"'
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 30
@@ -90,7 +97,7 @@ spec:
               command:
                 - sh
                 - -c
-                - 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+                - 'pg_isready -h 127.0.0.1 -U "$(cat "$POSTGRES_USER_FILE")" -d "$(cat "$POSTGRES_DB_FILE")"'
             periodSeconds: 5
             timeoutSeconds: 3
             failureThreshold: 6
@@ -99,7 +106,7 @@ spec:
               command:
                 - sh
                 - -c
-                - 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+                - 'pg_isready -h 127.0.0.1 -U "$(cat "$POSTGRES_USER_FILE")" -d "$(cat "$POSTGRES_DB_FILE")"'
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 6
@@ -113,6 +120,7 @@ spec:
         - name: postgres-init
           configMap:
             name: postgres-init
+        {{- include "jobs.openbaoVolumes" . | nindent 8 }}
   volumeClaimTemplates:
     - metadata:
         name: postgres-data

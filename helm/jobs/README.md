@@ -1,15 +1,16 @@
 # Jobs Helm chart
 
-The chart installs the API and worker, PostgreSQL, RabbitMQ, their Services,
-`jobs-config`, and the PostgreSQL migration ConfigMap. It expects
-`jobs-secrets` to exist in the release namespace before installation; the chart
-does not create or store credentials.
+The chart installs the API and worker, PostgreSQL, RabbitMQ, their dedicated
+ServiceAccounts (`jobs-api`, `jobs-worker`, `jobs-postgres`, `jobs-rabbitmq`),
+Services, `jobs-config`, and the PostgreSQL migration ConfigMap. All four
+workloads receive credentials exclusively from OpenBao via init-only Agent
+Injection; the chart does not create or store credentials in Kubernetes Secrets.
 
 ## Local Minikube
 
-For the full local Minikube + Terraform + Helm deployment into the `jobs` namespace (including building/loading local images, creating `jobs-secrets`, and installing Prometheus), run `pnpm k8s:up` from the repository root.
+For the full local Minikube + Terraform + Helm deployment into the `jobs` namespace (including building/loading local images and installing Prometheus), bootstrap OpenBao as documented in [docs/openbao/README.md](../../docs/openbao/README.md) and then run `pnpm k8s:up` from the repository root.
 
-To install the chart manually into an isolated test namespace, start the project's Minikube profile and build/load the local application images. The API and worker use `imagePullPolicy: Never`, so Minikube must have both images before the pods are created:
+To install the chart manually, ensure OpenBao is initialized, unsealed, configured, and populated (`pnpm openbao:init`, `pnpm openbao:unseal`, `pnpm openbao:configure`, `pnpm openbao:secrets`), and build/load the local application images. The API and worker use `imagePullPolicy: Never`, so Minikube must have both images before the pods are created:
 
 ```sh
 minikube start -p jobs
@@ -19,11 +20,11 @@ minikube -p jobs image load jobs-api:local
 minikube -p jobs image load jobs-worker:local
 ```
 
-Create the target namespace, then generate `jobs-secrets` from the repository's ignored `.env` file:
+Ensure the target namespace has the public OpenBao CA ConfigMap (`openbao-ca`). Note that by default the OpenBao Agent Injector webhook (`terraform/openbao/values.yaml`) and Kubernetes Auth roles (`scripts/openbao-configure.sh`) are scoped to namespace `jobs`; if installing into another namespace such as `jobs-helm-test`, update the injector's `namespaceSelector` and bind the four OpenBao roles to that namespace first:
 
 ```sh
 kubectl --context jobs create namespace jobs-helm-test
-K8S_CONTEXT=jobs K8S_NAMESPACE=jobs-helm-test bash scripts/k8s-secrets.sh
+K8S_CONTEXT=jobs JOBS_NAMESPACE=jobs-helm-test bash scripts/openbao-tls.sh
 helm lint helm/jobs
 helm template jobs helm/jobs
 helm install jobs helm/jobs --namespace jobs-helm-test --wait
@@ -88,7 +89,7 @@ settles, paste the exact printed JSON at the prompt:
 ```sh
 read -r -p 'Test payload: ' payload
 kubectl --context jobs -n jobs-helm-test exec -i postgres-0 -- \
-  sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v payload="$1"' sh "$payload" <<'SQL'
+  sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$(cat "$POSTGRES_USER_FILE")" -d "$(cat "$POSTGRES_DB_FILE")" -v payload="$1"' sh "$payload" <<'SQL'
 SELECT id, status FROM jobs WHERE type = 'sum' AND payload = :'payload'::jsonb;
 DELETE FROM jobs WHERE type = 'sum' AND payload = :'payload'::jsonb
   AND status IN ('completed', 'failed') RETURNING id;

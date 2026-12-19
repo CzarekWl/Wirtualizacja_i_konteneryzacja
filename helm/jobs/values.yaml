@@ -74,8 +74,21 @@ config:
   postgresHost: postgres
   rabbitmqHost: rabbitmq
 
-secrets:
-  existingSecret: jobs-secrets
+openbao:
+  address: https://openbao.openbao.svc:8200
+  authPath: auth/kubernetes
+  caConfigMapName: openbao-ca
+  caCertKey: ca.crt
+  tokenAudience: openbao
+  tokenExpirationSeconds: 600
+  roles:
+    api: jobs-api
+    worker: jobs-worker
+    postgres: jobs-postgres
+    rabbitmq: jobs-rabbitmq
+  secrets:
+    postgresPath: secret/data/jobs/postgres
+    rabbitmqPath: secret/data/jobs/rabbitmq
 
 monitoring:
   enabled: false
