@@ -22,6 +22,7 @@
     "test:coverage": "vitest run --coverage",
     "test:e2e": "pnpm --filter @jobs/shared build && vitest run --config vitest.e2e.config.ts",
     "k8s:up": "bash scripts/minikube-up.sh",
+    "k8s:worker-failure": "node scripts/k8s-worker-failure.ts",
     "k8s:monitoring": "bash scripts/monitoring.sh prometheus",
     "k8s:grafana": "bash scripts/monitoring.sh grafana",
     "k8s:load": "docker run --rm -i --network host -e RATE -e DURATION -e BASE_URL grafana/k6:1.0.0 run - < loadtest/jobs.js",

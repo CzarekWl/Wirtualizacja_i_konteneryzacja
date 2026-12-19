@@ -277,6 +277,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.resetAllMocks();
@@ -1392,6 +1393,36 @@ describe("worker", () => {
     shutdown.abort();
     await running;
   });
+
+  it.each([
+    { enabled: "true", attempts: 0, marked: true, held: true },
+    { enabled: "true", attempts: 1, marked: true, held: false },
+    { enabled: "false", attempts: 0, marked: true, held: false },
+    { enabled: "true", attempts: 0, marked: false, held: false },
+  ])(
+    "holds only the opted-in TEST-4 first claim %o",
+    async ({ enabled, attempts, marked, held }) => {
+      vi.useFakeTimers();
+      vi.stubEnv("WORKER_FAILURE_TEST", enabled);
+      const csv = marked ? `value,run\n42,TEST-4-${"a".repeat(32)}` : "value\n42";
+      const job = { ...csvStatsJob, payload: { csv } };
+      const { start, receive, shutdown, channel, state } = fixture({ attempts }, job);
+      const running = start({ csv_stats: processCsvStatsJob });
+      const message = delivery(JSON.stringify(job));
+      (await receive)(message);
+      await vi.advanceTimersByTimeAsync(0);
+      if (held) {
+        expect(state).toMatchObject({ status: "processing", attempts: 1 });
+        expect(console.info).toHaveBeenCalledWith(`TEST-4 processing ${job.jobId}`);
+        expect(channel.ack).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(90000);
+      }
+      expect(state.status).toBe("completed");
+      expect(channel.ack).toHaveBeenCalledExactlyOnceWith(message);
+      shutdown.abort();
+      await running;
+    },
+  );
 
   it("persists CSV statistics before acknowledging the delivery", async () => {
     const job = { ...csvStatsJob, payload: { csv: "value\n-2\n3\n5" } };

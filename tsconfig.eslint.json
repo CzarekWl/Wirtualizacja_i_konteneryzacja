@@ -11,6 +11,8 @@
     "packages/*/src/**/*.ts",
     "apps/*/src/**/*.ts",
     "e2e/**/*.ts",
+    "apps/api/scripts/verify-worker-failure.ts",
+    "scripts/k8s-worker-failure.ts",
     "vitest.config.ts",
     "vitest.e2e.config.ts"
   ]
