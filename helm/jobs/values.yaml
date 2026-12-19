@@ -17,6 +17,7 @@ api:
       memory: 256Mi
 
 worker:
+  failureTest: false
   replicaCount: 3
   metricsPort: 9100
   image:

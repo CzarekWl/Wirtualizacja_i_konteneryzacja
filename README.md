@@ -262,6 +262,60 @@ kubectl --context jobs -n monitoring port-forward svc/kube-prometheus-stack-prom
 > [!NOTE]
 > `/metrics` on both the API and worker is served on a dedicated internal port (`METRICS_PORT=9100`), never on the public API port (`3000`). Credentials are loaded from `.env` into `jobs-secrets` (base64-encoded, not encrypted; local Minikube only) so they are never written to Terraform state. PostgreSQL and RabbitMQ initialize their stored passwords only once on an empty volume, and pods read `secretKeyRef` only at startup — to change credentials locally, recreate the cluster with `pnpm k8s:down && pnpm k8s:up`.
 
+### Worker failure and recovery (TEST-4, #39)
+
+Use an isolated Minikube profile. **This test deletes one busy worker pod
+with a one-second grace period.** Do not run it during a rollout, scaling
+operation or other workload. Use the prerequisites above, a configured
+`.env`, Node.js 24.8+ and pnpm 12.21+. The Kubernetes user needs permission
+to read deployments, ReplicaSets, pods and logs, exec into the API pod and
+delete a worker pod. The default installation provides three workers.
+
+From the repository root, enable the test mode for this installation:
+
+```bash
+pnpm install --frozen-lockfile
+TF_VAR_worker_failure_test=true pnpm k8s:up
+pnpm k8s:worker-failure
+```
+
+The default context and namespace are both `jobs`. Set `K8S_CONTEXT` and
+`K8S_NAMESPACE` consistently for a different test installation. No port
+forward is needed. Repeat only the last command for another run. After
+testing, run `TF_VAR_worker_failure_test=false pnpm k8s:up` to restore the
+default worker configuration.
+
+The script requires a stable deployment with at least two Ready workers.
+It posts one uniquely marked CSV job to `POST /jobs`. Only in test mode,
+the worker logs the ID after claiming the first attempt and holds that
+delivery for up to 90 seconds before computing the result. The script checks
+the active PostgreSQL lease and container identity before deleting that pod.
+It requires the original UID to disappear and a new Ready pod controlled by
+the same ReplicaSet within 30 seconds of requesting deletion.
+
+Expect about five minutes for job recovery. RabbitMQ requeues the unacknowledged
+delivery when the consumer disconnects. While the five-minute PostgreSQL lease
+is active, workers defer delivery through the ten-second retry queue. The test
+allows 390 seconds after pod replacement for a new claim and completion.
+It never changes the lease, scales the deployment or purges queues.
+
+A successful run prints the job ID, original and replacement pod names and
+UIDs, timings and a `PASS` summary. It requires `completed`, at least two
+database attempts and the expected CSV statistics before removing only the
+matching test row. Failures exit nonzero. Use the printed job ID and run
+marker to inspect any remaining row.
+
+If no claim appears, check test mode and worker connectivity. If the
+replacement misses its deadline, inspect scheduling and image events.
+For a stuck job, check RabbitMQ and PostgreSQL connectivity and the lease
+before rerunning. With the default context and namespace, use:
+
+```bash
+kubectl --context jobs -n jobs get pods -l app=worker -o wide
+kubectl --context jobs -n jobs get events --sort-by=.metadata.creationTimestamp
+kubectl --context jobs -n jobs logs -l app=worker --prefix --tail=100
+```
+
 ### Worker parallelism (TEST-3)
 
 Use a dedicated Minikube environment with the prerequisites above, Node.js

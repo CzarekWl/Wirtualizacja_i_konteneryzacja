@@ -49,3 +49,9 @@ variable "monitoring_chart_version" {
   type        = string
   default     = "96.2.1"
 }
+
+variable "worker_failure_test" {
+  description = "Enable the TEST-4 interruption window for marked CSV jobs in isolated test clusters."
+  type        = bool
+  default     = false
+}

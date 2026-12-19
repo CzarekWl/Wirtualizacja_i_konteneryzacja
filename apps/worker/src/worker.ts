@@ -378,6 +378,16 @@ async function consumeJob(
   let processingError: unknown;
   let processingFailed = false;
   try {
+    // TEST-4: hold only the first claimed delivery, before result storage and ACK.
+    if (
+      process.env.WORKER_FAILURE_TEST === "true" &&
+      attempt === 1 &&
+      job.type === "csv_stats" &&
+      /^value,run\n42,TEST-4-[a-f0-9]{32}$/.test(job.payload.csv)
+    ) {
+      console.info(`TEST-4 processing ${job.jobId}`);
+      await new Promise<void>((resolve) => setTimeout(resolve, 90_000));
+    }
     result = await processJob();
   } catch (error) {
     processingError = error;
