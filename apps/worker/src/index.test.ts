@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -27,6 +30,7 @@ vi.mock("./worker.js", () => ({
 import { main, SERVICE_NAME, SHARED_PACKAGE_NAME } from "./index.js";
 
 const originalEnv = {
+  JOBS_SECRETS_FILE: process.env.JOBS_SECRETS_FILE,
   DATABASE_URL: process.env.DATABASE_URL,
   POSTGRES_HOST: process.env.POSTGRES_HOST,
   POSTGRES_PORT: process.env.POSTGRES_PORT,
@@ -48,6 +52,7 @@ beforeEach(() => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
   process.exitCode = undefined;
+  delete process.env.JOBS_SECRETS_FILE;
   delete process.env.DATABASE_URL;
   delete process.env.POSTGRES_HOST;
   delete process.env.POSTGRES_PORT;
@@ -263,5 +268,66 @@ describe("worker entry point", () => {
     );
     expect(process.exitCode).toBe(1);
     expect(workerMocks.runWorker).not.toHaveBeenCalled();
+  });
+
+  it("loads credentials from JOBS_SECRETS_FILE with precedence over env URLs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "worker-secrets-test-"));
+    try {
+      const secretsFile = join(dir, "jobs.json");
+      writeFileSync(
+        secretsFile,
+        JSON.stringify({
+          postgres: { username: "vault-pg", password: "pg/secret", database: "jobs" },
+          rabbitmq: { username: "vault-rmq", password: "rmq@secret" },
+        }),
+        "utf8",
+      );
+
+      process.env.JOBS_SECRETS_FILE = secretsFile;
+      process.env.POSTGRES_HOST = "postgres";
+      process.env.POSTGRES_PORT = "5432";
+      process.env.RABBITMQ_HOST = "rabbitmq";
+      process.env.RABBITMQ_PORT = "5672";
+      process.env.DATABASE_URL = "postgresql://ignored:ignored@ignored:5432/ignored";
+      process.env.RABBITMQ_URL = "amqp://ignored:ignored@ignored:5672";
+      workerMocks.runWorker.mockResolvedValue(undefined);
+
+      await main();
+
+      expect(workerMocks.runWorker).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          databaseUrl: "postgresql://vault-pg:pg%2Fsecret@postgres:5432/jobs",
+          rabbitMqUrl: "amqp://vault-rmq:rmq%40secret@rabbitmq:5672",
+        }),
+      );
+      expect(process.exitCode).not.toBe(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("sets exit code 1 and does not fall back when JOBS_SECRETS_FILE is invalid", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "worker-secrets-test-"));
+    try {
+      const secretToken = "WORKER_SECRET_NO_LEAK_42";
+      const secretsFile = join(dir, "broken.json");
+      writeFileSync(secretsFile, `{"postgres":{"password":"${secretToken}"`, "utf8");
+
+      process.env.JOBS_SECRETS_FILE = secretsFile;
+      process.env.DATABASE_URL = "postgresql://localhost/jobs";
+      process.env.RABBITMQ_URL = "amqp://broker";
+
+      await main();
+
+      expect(process.exitCode).toBe(1);
+      expect(workerMocks.runWorker).not.toHaveBeenCalled();
+      expect(console.error).toHaveBeenCalledExactlyOnceWith(
+        `Secrets file "${secretsFile}" does not contain valid JSON`,
+      );
+      const logged = String((console.error as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]);
+      expect(logged).not.toContain(secretToken);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

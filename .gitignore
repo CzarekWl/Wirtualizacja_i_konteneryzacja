@@ -86,3 +86,10 @@ secrets/
 crash.log
 *.tfvars
 *.tfvars.json
+
+# OpenBao local artifacts & reference docs
+.openbao-ref/
+*.snap
+openbao-init*.json
+*.key
+*.pem

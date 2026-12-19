@@ -1,0 +1,182 @@
+# OpenBao Helm chart values (pinned to openbao/openbao 0.30.9 / OpenBao v2.7.4).
+# Single-node Integrated Storage (Raft) — NOT High Availability.
+# Contains no secrets; TLS keys live in Kubernetes Secret `openbao-server-tls`
+# created out-of-band by scripts/openbao-tls.sh.
+
+global:
+  enabled: true
+  tlsDisable: false
+
+injector:
+  enabled: true
+  replicas: 1
+  image:
+    registry: "docker.io"
+    repository: "hashicorp/vault-k8s"
+    tag: "1.7.6"
+    pullPolicy: IfNotPresent
+  agentImage:
+    registry: "quay.io"
+    repository: "openbao/openbao"
+    tag: "2.7.4"
+    pullPolicy: IfNotPresent
+  authPath: "auth/kubernetes"
+  agentDefaults:
+    cpuRequest: "25m"
+    cpuLimit: "200m"
+    memRequest: "32Mi"
+    memLimit: "128Mi"
+    templateConfig:
+      exitOnRetryFailure: true
+  webhook:
+    failurePolicy: Fail
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: jobs
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "64Mi"
+    limits:
+      cpu: "250m"
+      memory: "128Mi"
+  affinity: ""
+
+server:
+  image:
+    registry: "quay.io"
+    repository: "openbao/openbao"
+    tag: "2.7.4"
+    pullPolicy: IfNotPresent
+
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "128Mi"
+    limits:
+      cpu: "500m"
+      memory: "256Mi"
+
+  service:
+    enabled: true
+    type: ClusterIP
+    active:
+      enabled: true
+    standby:
+      enabled: false
+
+  authDelegator:
+    enabled: true
+
+  # Readiness marks the pod Ready only when initialized and unsealed (chart default exec).
+  readinessProbe:
+    enabled: true
+    failureThreshold: 2
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    successThreshold: 1
+    timeoutSeconds: 3
+
+  # Liveness treats sealed and uninitialized states as healthy (HTTP 204) so kubelet
+  # does not restart a sealed node awaiting manual Shamir unseal.
+  livenessProbe:
+    enabled: true
+    path: "/v1/sys/health?standbyok=true&sealedcode=204&uninitcode=204"
+    port: 8200
+    failureThreshold: 3
+    initialDelaySeconds: 60
+    periodSeconds: 10
+    successThreshold: 1
+    timeoutSeconds: 5
+
+  extraEnvironmentVars:
+    BAO_CACERT: "/openbao/tls/ca.crt"
+
+  volumes:
+    - name: openbao-tls
+      secret:
+        secretName: openbao-server-tls
+        defaultMode: 420
+
+  volumeMounts:
+    - name: openbao-tls
+      mountPath: /openbao/tls
+      readOnly: true
+
+  affinity: ""
+
+  dataStorage:
+    enabled: true
+    size: "1Gi"
+    storageClass: null
+    accessMode: ReadWriteOnce
+
+  # Audit logs are written declaratively to stdout; no separate audit PVC needed.
+  auditStorage:
+    enabled: false
+
+  standalone:
+    enabled: false
+
+  # Single-node Raft provides persistent Integrated Storage and native Raft snapshots,
+  # not high availability. Manual Shamir unseal is required after every pod restart.
+  ha:
+    enabled: true
+    replicas: 1
+    apiAddr: "https://openbao.openbao.svc:8200"
+    clusterAddr: null
+    disruptionBudget:
+      enabled: false
+    raft:
+      enabled: true
+      setNodeId: true
+      config: |
+        ui = true
+
+        listener "tcp" {
+          address         = "[::]:8200"
+          cluster_address = "[::]:8201"
+          tls_disable     = false
+          tls_cert_file   = "/openbao/tls/tls.crt"
+          tls_key_file    = "/openbao/tls/tls.key"
+          tls_min_version = "tls12"
+        }
+
+        storage "raft" {
+          path = "/openbao/data"
+        }
+
+        audit "file" "to-stdout" {
+          description = "Write audit information to standard output."
+          options {
+            file_path = "stdout"
+          }
+        }
+
+        service_registration "kubernetes" {}
+
+  statefulSet:
+    securityContext:
+      pod:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      container:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop:
+            - ALL
+
+# UI is enabled inside server config (ui = true) for port-forward access only;
+# do not create an extra UI Service.
+ui:
+  enabled: false
+
+csi:
+  enabled: false
+
+snapshotAgent:
+  enabled: false

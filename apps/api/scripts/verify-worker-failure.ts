@@ -1,7 +1,7 @@
 // Stream into the API pod to keep database credentials inside the cluster.
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import { JobId, JobRequest } from "@jobs/shared";
+import { JobId, JobRequest, loadJobsSecrets } from "@jobs/shared";
 import { Client } from "pg";
 
 const [phase, run, id] = process.argv.slice(2);
@@ -11,12 +11,13 @@ const request = JobRequest.parse({
   payload: { csv: `value,run\n42,TEST-4-${run}` },
 });
 const env = process.env;
+const fileSecrets = loadJobsSecrets(env);
 const db = new Client({
   host: env.POSTGRES_HOST,
   port: Number(env.POSTGRES_PORT),
-  user: env.POSTGRES_USER,
-  password: env.POSTGRES_PASSWORD,
-  database: env.POSTGRES_DB,
+  user: fileSecrets?.postgres.username ?? env.POSTGRES_USER,
+  password: fileSecrets?.postgres.password ?? env.POSTGRES_PASSWORD,
+  database: fileSecrets?.postgres.database ?? env.POSTGRES_DB,
   connectionTimeoutMillis: 5000,
   query_timeout: 5000,
 });

@@ -13,10 +13,12 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- include "jobs.openbaoAppAnnotations" (dict "root" . "role" .Values.openbao.roles.worker) | nindent 8 }}
       labels:
         {{- include "jobs.selectorLabels" (dict "component" "worker") | nindent 8 }}
         {{- include "jobs.labels" . | nindent 8 }}
     spec:
+      serviceAccountName: {{ .Values.openbao.roles.worker }}
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: {{ .Values.worker.terminationGracePeriodSeconds }}
       securityContext:
@@ -70,28 +72,7 @@ spec:
                 configMapKeyRef:
                   name: jobs-config
                   key: RABBITMQ_PORT
-            - name: POSTGRES_USER
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: POSTGRES_USER
-            - name: POSTGRES_DB
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: POSTGRES_DB
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: POSTGRES_PASSWORD
-            - name: RABBITMQ_USER
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: RABBITMQ_USER
-            - name: RABBITMQ_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: RABBITMQ_PASSWORD
+            - name: JOBS_SECRETS_FILE
+              value: /vault/secrets/jobs.json
+      volumes:
+        {{- include "jobs.openbaoVolumes" . | nindent 8 }}
