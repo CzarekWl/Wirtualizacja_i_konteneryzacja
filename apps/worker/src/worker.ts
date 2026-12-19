@@ -408,6 +408,7 @@ async function consumeJob(
         await deferMessage(channel, message, job, canSettle);
         return;
       }
+      console.info(`Completed job ${job.jobId}`);
       metrics?.jobsProcessed.inc({ type: job.type, outcome: "completed" });
       metrics?.jobProcessingDuration.observe(
         { type: job.type, outcome: "completed" },

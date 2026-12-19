@@ -262,6 +262,41 @@ kubectl --context jobs -n monitoring port-forward svc/kube-prometheus-stack-prom
 > [!NOTE]
 > `/metrics` on both the API and worker is served on a dedicated internal port (`METRICS_PORT=9100`), never on the public API port (`3000`). Credentials are loaded from `.env` into `jobs-secrets` (base64-encoded, not encrypted; local Minikube only) so they are never written to Terraform state. PostgreSQL and RabbitMQ initialize their stored passwords only once on an empty volume, and pods read `secretKeyRef` only at startup — to change credentials locally, recreate the cluster with `pnpm k8s:down && pnpm k8s:up`.
 
+### Worker parallelism (TEST-3)
+
+Use a dedicated Minikube environment with the prerequisites above, Node.js
+24.8+, pnpm 12.21+, and permission to list pods, exec into the API and read
+worker logs. Prepare `.env` as described above. Run from the repository root:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm k8s:up
+pnpm k8s:parallelism
+```
+
+Run `k8s:up` after switching branches so workers use the image that logs
+successful completions. The default installation has three workers. To repeat
+the test, run just `pnpm k8s:parallelism`. It uses the `jobs` context and
+namespace by default (override with `K8S_CONTEXT` and `K8S_NAMESPACE`).
+No port-forward or monitoring service is required.
+
+The verifier waits up to 60 seconds for at least two Ready workers. Inside
+the API pod it sends 100 real `POST /jobs` requests in batches of ten.
+Each sum payload contains a random run prefix and an index from 0 to 99.
+It polls PostgreSQL for the 100 distinct returned IDs for up to two minutes.
+Missing or failed jobs fail the run. Once all jobs complete, it deletes only
+completed rows matching both the IDs and exact test payloads. An interrupted
+or failed submission or processing check can leave rows for inspection.
+Use the printed payload prefix to identify them. Requests are never retried.
+
+Expect per-pod completion counts totaling 100, a pair of overlapping jobs
+on different pods, and `PASS: 100 completed, 0 pending, 0 processing, 0 failed.`
+The verifier allows 30 seconds for completion logs to appear and matches
+each ID to a worker before comparing PostgreSQL `started_at` and `finished_at`.
+Uneven counts are fine. Missing logs (including after a restart), a single
+processing pod or sequential processing produce `FAIL` and a nonzero exit.
+Save the run output as evidence for issue #38.
+
 ### Live Grafana dashboard (OBS-3)
 
 1. Run `pnpm k8s:up` with monitoring enabled (the default). Terraform provisions
