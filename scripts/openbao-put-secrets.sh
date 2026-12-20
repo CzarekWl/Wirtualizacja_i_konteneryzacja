@@ -20,7 +20,8 @@ while [[ $# -gt 0 ]]; do
       echo "Usage: $0 [--force] [--env-file PATH]"
       echo "Uploads PostgreSQL and RabbitMQ credentials from .env into OpenBao KV v2"
       echo "(secret/jobs/postgres and secret/jobs/rabbitmq) via stdin JSON."
-      echo "Skips writing if values are unchanged unless --force is specified."
+      echo "Skips writing secrets that already have an active KV v2 version unless"
+      echo "--force is specified (note: openbao:rotate does not update .env)."
       exit 0
       ;;
     *)
@@ -186,75 +187,43 @@ sync_secret() {
 
   if [[ "$FORCE" != "true" ]]; then
     set +e
-    local compare_status
-    compare_status="$(
-      bao_authed kv get -format=json -mount=secret "$secret_subpath" 2>/dev/null | \
+    local meta_json meta_rc
+    meta_json="$(bao_authed kv metadata get -format=json -mount=secret "$secret_subpath" 2>/dev/null)"
+    meta_rc=$?
+    set -e
+
+    if [[ "$meta_rc" -eq 0 && -n "$meta_json" ]]; then
+      local active_version
+      active_version="$(
         python3 -c '
 import json, sys
-
 raw = sys.stdin.read().strip()
 if not raw:
-    print("missing")
+    print(0)
     sys.exit(0)
-
 try:
     doc = json.loads(raw)
 except json.JSONDecodeError:
-    print("missing")
+    print(0)
     sys.exit(0)
-
-outer = doc.get("data") or {}
-current = outer.get("data")
-metadata = outer.get("metadata") or {}
-version = metadata.get("version")
-if not isinstance(current, dict) or metadata.get("deletion_time") or metadata.get("destroyed"):
-    print("changed")
-    sys.exit(0)
-
-def parse_env(path: str) -> dict[str, str]:
-    values: dict[str, str] = {}
-    with open(path, "r", encoding="utf-8") as fh:
-        for raw_line in fh:
-            line = raw_line.rstrip("\r\n")
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if stripped.startswith("export "):
-                line = line[line.index("export ") + len("export "):]
-            if "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            key = key.strip()
-            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'\''", "\""):
-                val = val[1:-1]
-            values[key] = val
-    return values
-
-env_vals = parse_env(sys.argv[1])
-kind = sys.argv[2]
-if kind == "postgres":
-    desired = {
-        "username": env_vals["POSTGRES_USER"],
-        "password": env_vals["POSTGRES_PASSWORD"],
-        "database": env_vals["POSTGRES_DB"],
-    }
+data = doc.get("data") or {}
+try:
+    cur = int(data.get("current_version") or 0)
+except (TypeError, ValueError):
+    cur = 0
+versions = data.get("versions") or {}
+cur_meta = versions.get(str(cur)) or {}
+if cur > 0 and not cur_meta.get("deletion_time") and not cur_meta.get("destroyed"):
+    print(cur)
 else:
-    desired = {
-        "username": env_vals["RABBITMQ_USER"],
-        "password": env_vals["RABBITMQ_PASSWORD"],
-    }
+    print(0)
+' <<< "$meta_json"
+      )"
 
-if current == desired and version is not None:
-    print(f"unchanged:{version}")
-else:
-    print("changed")
-' "$ENV_FILE" "$kind"
-    )"
-    set -e
-
-    if [[ "$compare_status" == unchanged:* ]]; then
-      echo "secret/${secret_subpath}: unchanged (version ${compare_status#unchanged:}) — skipped"
-      return 0
+      if [[ "$active_version" -gt 0 ]]; then
+        echo "secret/${secret_subpath}: already exists (version ${active_version}) — skipped (use --force to overwrite; note: openbao:rotate does not update .env)"
+        return 0
+      fi
     fi
   fi
 

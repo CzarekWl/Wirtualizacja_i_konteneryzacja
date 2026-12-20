@@ -138,7 +138,10 @@ secret/jobs/postgres: written (version 1)
 secret/jobs/rabbitmq: written (version 1)
 ```
 
-Re-running `pnpm openbao:secrets` skips unchanged secrets unless `--force` is passed.
+Re-running `pnpm openbao:secrets` skips secrets that already have an active KV v2 version (checked
+via metadata only, without reading values) unless `--force` is passed. This prevents stale `.env`
+values from overwriting passwords that were rotated via `pnpm openbao:rotate` (which does not
+modify `.env`).
 
 ### 8. Deploy the Jobs Stack
 
@@ -150,7 +153,15 @@ pnpm k8s:up
 initialized and unsealed, and that `secret/jobs/postgres` and `secret/jobs/rabbitmq` exist (via
 metadata only, without reading values). It syncs the public CA ConfigMap `openbao-ca` into `jobs`
 if needed, builds `:local` images, applies `terraform/`, and restarts `deploy/api` and
-`deploy/worker`.
+`deploy/worker`. After both rollouts complete cleanly, it deletes any leftover legacy
+`secret/jobs-secrets` Kubernetes Secret from namespace `jobs` and prints a migration notice.
+
+If you are migrating an existing cluster to OpenBao without running `pnpm k8s:up`, remove the
+obsolete Secret manually after verifying all pods are `1/1 Running` with `vault-agent-init`:
+
+```sh
+kubectl --context jobs -n jobs delete secret jobs-secrets
+```
 
 ### 9. Verify Secret Injection
 
@@ -199,6 +210,12 @@ What `scripts/openbao-rotate.sh` performs (without printing passwords or passing
    - RabbitMQ: pipes the new password over stdin to `rabbitmqctl change_password <user>` on
      `rabbitmq-0`.
 3. Writes the new KV v2 version to `secret/jobs/<service>` via stdin JSON.
+   - If writing to OpenBao fails after updating the backing service, the script automatically
+     rolls the backing service password back to match the previous KV v2 version and exits
+     non-zero so credentials remain consistent.
+   - If that automatic rollback **also** fails, the newly generated password is saved atomically
+     to `~/.openbao/jobs/recovery/failed-rotate-<service>-<UTC>.pw` (dir `0700`, file `0600`) and
+     its path and recovery steps are printed to stderr without printing the password.
 4. Runs `kubectl rollout restart deploy/api deploy/worker` and waits for both deployments to become
    Ready.
 
@@ -364,9 +381,10 @@ to pause without data loss.
 ## Security Notes
 
 - **Key & bootstrap storage**: TLS private keys (`ca.key`, `server.key`), Shamir unseal shares +
-  initial root token (`init.json`), and Raft snapshots live outside the repository under
-  `~/.openbao/jobs/` (`0700` directories, `0600` files). `.gitignore` also blocks `*.key`, `*.pem`,
-  `*.snap`, and `openbao-init*.json`.
+  initial root token (`init.json`), Raft snapshots (`snapshots/`), and any double-failure rotation
+  recovery passwords (`recovery/failed-rotate-<service>-<UTC>.pw`) live outside the repository under
+  `~/.openbao/jobs/` (`0700` directories, `0600` files). Delete recovery files once credentials are
+  reconciled. `.gitignore` also blocks `*.key`, `*.pem`, `*.snap`, and `openbao-init*.json`.
 - **Root token handling**: Used only by operator bootstrap/maintenance scripts, streamed over stdin
   into `kubectl exec -i openbao-0`, never passed as CLI arguments, never stored in Terraform state,
   and never given to workloads.

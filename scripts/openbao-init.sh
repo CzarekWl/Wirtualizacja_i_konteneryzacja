@@ -56,7 +56,26 @@ elif [[ "$init_rc" -ne 2 ]]; then
 fi
 
 TMP_FILE="$(mktemp "${OPENBAO_DIR}/.init.json.XXXXXX")"
-trap 'rm -f "$TMP_FILE"' EXIT
+INIT_SUCCEEDED=false
+
+cleanup_tmp_file() {
+  if [[ ! -e "$TMP_FILE" ]]; then
+    return 0
+  fi
+
+  if [[ "$INIT_SUCCEEDED" == "true" && -s "$TMP_FILE" ]]; then
+    chmod 600 "$TMP_FILE"
+    echo "WARNING: OpenBao init succeeded, but finalizing ${INIT_FILE} failed." >&2
+    echo "Preserved raw init output (mode 0600, never printed) at:" >&2
+    echo "  ${TMP_FILE}" >&2
+    echo "Inspect it securely and move it to ${INIT_FILE} once verified (do not re-run openbao:init)." >&2
+    return 0
+  fi
+
+  rm -f "$TMP_FILE"
+}
+
+trap cleanup_tmp_file EXIT
 chmod 600 "$TMP_FILE"
 
 kubectl --context "$K8S_CONTEXT" --namespace "$OPENBAO_NAMESPACE" \
@@ -65,6 +84,7 @@ kubectl --context "$K8S_CONTEXT" --namespace "$OPENBAO_NAMESPACE" \
     -key-shares="$KEY_SHARES" \
     -key-threshold="$KEY_THRESHOLD" \
     -format=json > "$TMP_FILE"
+INIT_SUCCEEDED=true
 
 # Sanity-check that the written file is valid JSON containing keys without printing them.
 python3 - "$TMP_FILE" <<'PY'
@@ -79,6 +99,10 @@ if not keys or not root_token:
 PY
 
 mv -n "$TMP_FILE" "$INIT_FILE"
+if [[ -e "$TMP_FILE" ]]; then
+  echo "Refusing to overwrite existing ${INIT_FILE}." >&2
+  exit 1
+fi
 chmod 600 "$INIT_FILE"
 
 echo "OpenBao initialized (shares=${KEY_SHARES}, threshold=${KEY_THRESHOLD})."

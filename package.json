@@ -15,7 +15,7 @@
     "dev:worker": "pnpm --parallel --filter @jobs/shared --filter @jobs/worker dev",
     "build": "pnpm -r build",
     "typecheck": "tsc -b && tsc -p tsconfig.eslint.json",
-    "lint": "eslint \"apps/*/src/**/*.ts\" \"packages/*/src/**/*.ts\" \"e2e/**/*.ts\" vitest.config.ts vitest.e2e.config.ts eslint.config.js --max-warnings 0",
+    "lint": "eslint \"apps/*/src/**/*.ts\" \"packages/*/src/**/*.ts\" \"e2e/**/*.ts\" \"scripts/**/*.test.ts\" vitest.config.ts vitest.e2e.config.ts eslint.config.js --max-warnings 0",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "pnpm --filter @jobs/shared build && vitest run",

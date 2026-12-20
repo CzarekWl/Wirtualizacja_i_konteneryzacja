@@ -191,6 +191,12 @@ kubectl --context "$K8S_CONTEXT" -n "$K8S_NAMESPACE" rollout restart deploy/api 
 kubectl --context "$K8S_CONTEXT" -n "$K8S_NAMESPACE" rollout status deploy/api --timeout=120s
 kubectl --context "$K8S_CONTEXT" -n "$K8S_NAMESPACE" rollout status deploy/worker --timeout=120s
 
+# Remove legacy jobs-secrets Kubernetes Secret only after OpenBao-backed rollouts succeed.
+if kubectl --context "$K8S_CONTEXT" -n "$K8S_NAMESPACE" get secret jobs-secrets >/dev/null 2>&1; then
+  kubectl --context "$K8S_CONTEXT" -n "$K8S_NAMESPACE" delete secret jobs-secrets >/dev/null
+  echo "Migration notice: removed obsolete Kubernetes Secret 'jobs-secrets' from namespace '${K8S_NAMESPACE}' after verifying OpenBao-backed workloads."
+fi
+
 echo ""
 echo "Stack is ready in namespace '${K8S_NAMESPACE}' (context '${K8S_CONTEXT}')."
 echo "  API:        kubectl --context ${K8S_CONTEXT} -n ${K8S_NAMESPACE} port-forward svc/api 8080:3000"

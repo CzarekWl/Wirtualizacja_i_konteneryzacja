@@ -118,18 +118,18 @@ chmod 600 "$NEW_PW_FILE"
 
 # 1. Generate or read+validate the new password without printing it.
 if [[ "$PASSWORD_STDIN" == "true" ]]; then
-  python3 - "$NEW_PW_FILE" <<'PY'
+  python3 -c '
 import sys
 pw = sys.stdin.read().rstrip("\r\n")
 if len(pw) < 12:
     sys.stderr.write("Password must be at least 12 characters long.\n")
     sys.exit(1)
 if "#" in pw or pw != pw.strip() or any(ch in pw for ch in ("\r", "\n", "\t", " ")):
-    sys.stderr.write("Password cannot contain '#', whitespace, or control characters.\n")
+    sys.stderr.write("Password cannot contain \x27#\x27, whitespace, or control characters.\n")
     sys.exit(1)
 with open(sys.argv[1], "w", encoding="utf-8") as fh:
     fh.write(pw)
-PY
+' "$NEW_PW_FILE"
 else
   python3 - "$NEW_PW_FILE" <<'PY'
 import secrets, string, sys
@@ -140,16 +140,17 @@ with open(sys.argv[1], "w", encoding="utf-8") as fh:
 PY
 fi
 
-# 2. Read current username (and database for postgres) + current KV version.
+# 2. Read current username (and database for postgres), previous password, + current KV version.
 SECRET_SUBPATH="jobs/${SERVICE}"
 CURRENT_JSON_FILE="${TMP_DIR}/current.json"
-touch "$CURRENT_JSON_FILE"
-chmod 600 "$CURRENT_JSON_FILE"
+PREV_PW_FILE="${TMP_DIR}/prev_password"
+touch "$CURRENT_JSON_FILE" "$PREV_PW_FILE"
+chmod 600 "$CURRENT_JSON_FILE" "$PREV_PW_FILE"
 
 bao_authed kv get -format=json -mount=secret "$SECRET_SUBPATH" > "$CURRENT_JSON_FILE"
 
 read -r TARGET_USER TARGET_DB PREV_VERSION < <(
-  python3 - "$CURRENT_JSON_FILE" "$SERVICE" <<'PY'
+  python3 - "$CURRENT_JSON_FILE" "$SERVICE" "$PREV_PW_FILE" <<'PY'
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     doc = json.load(fh)
@@ -157,50 +158,72 @@ outer = doc.get("data") or {}
 data = outer.get("data") or {}
 meta = outer.get("metadata") or {}
 service = sys.argv[2]
+prev_pw_path = sys.argv[3]
 username = data.get("username") or ""
+password = data.get("password")
 database = data.get("database") or "-"
 version = meta.get("version")
-if not username or version is None:
-    sys.stderr.write(f"Current secret/{service} is missing required fields.\n")
+if not username or password is None or password == "" or version is None:
+    sys.stderr.write(f"Current secret/jobs/{service} is missing required fields.\n")
     sys.exit(1)
 if service == "postgres" and database == "-":
     sys.stderr.write("Current secret/jobs/postgres is missing 'database'.\n")
     sys.exit(1)
+with open(prev_pw_path, "w", encoding="utf-8") as out:
+    out.write(password)
 print(username, database, version)
 PY
 )
 
+apply_service_password() {
+  local service="$1"
+  local target_user="$2"
+  local pw_file="$3"
+
+  if [[ "$service" == "postgres" ]]; then
+    python3 -c '
+import sys
+role = sys.argv[1].replace("\"", "\"\"")
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    pw = fh.read().replace("\x27", "\x27\x27")
+print("ALTER ROLE \"" + role + "\" WITH PASSWORD \x27" + pw + "\x27;")
+' "$target_user" "$pw_file" | \
+      kubectl --context "$K8S_CONTEXT" --namespace "$JOBS_NAMESPACE" \
+        exec -i postgres-0 -- \
+        sh -c 'psql -X -q -v ON_ERROR_STOP=1 -U "$(cat "$POSTGRES_USER_FILE")" -d "$(cat "$POSTGRES_DB_FILE")"'
+  else
+    {
+      cat "$pw_file"
+      printf '\n'
+    } | kubectl --context "$K8S_CONTEXT" --namespace "$JOBS_NAMESPACE" \
+      exec -i rabbitmq-0 -- rabbitmqctl change_password "$target_user" >/dev/null
+  fi
+}
+
 echo "Rotating secret/${SECRET_SUBPATH} for user '${TARGET_USER}' (current KV version: ${PREV_VERSION})..."
 
 # 3. Update the backing service password FIRST (never echoing or passing password in argv).
+apply_service_password "$SERVICE" "$TARGET_USER" "$NEW_PW_FILE"
 if [[ "$SERVICE" == "postgres" ]]; then
-  python3 - "$TARGET_USER" "$NEW_PW_FILE" <<'PY' | \
-    kubectl --context "$K8S_CONTEXT" --namespace "$JOBS_NAMESPACE" \
-      exec -i postgres-0 -- \
-      sh -c 'psql -X -q -v ON_ERROR_STOP=1 -U "$(cat "$POSTGRES_USER_FILE")" -d "$(cat "$POSTGRES_DB_FILE")"'
-import sys
-role = sys.argv[1].replace('"', '""')
-with open(sys.argv[2], "r", encoding="utf-8") as fh:
-    pw = fh.read().replace("'", "''")
-print(f'ALTER ROLE "{role}" WITH PASSWORD \'{pw}\';')
-PY
   echo "Updated PostgreSQL password for role '${TARGET_USER}' on postgres-0."
 else
-  {
-    cat "$NEW_PW_FILE"
-    printf '\n'
-  } | kubectl --context "$K8S_CONTEXT" --namespace "$JOBS_NAMESPACE" \
-    exec -i rabbitmq-0 -- rabbitmqctl change_password "$TARGET_USER" >/dev/null
   echo "Updated RabbitMQ password for user '${TARGET_USER}' on rabbitmq-0."
 fi
 
 # 4. Write the new KV v2 version in OpenBao via stdin JSON.
+put_rc=0
+NEW_VERSION=""
+set +e
 NEW_VERSION="$(
   python3 - "$SERVICE" "$TARGET_USER" "$TARGET_DB" "$NEW_PW_FILE" <<'PY' | \
     bao_authed_stdin kv put -format=json -mount=secret "$SECRET_SUBPATH" - | \
     python3 -c '
 import json, sys
-doc = json.loads(sys.stdin.read())
+raw = sys.stdin.read().strip()
+if not raw:
+    sys.stderr.write("Unexpected empty bao kv put response\n")
+    sys.exit(1)
+doc = json.loads(raw)
 ver = (doc.get("data") or {}).get("version")
 if ver is None:
     sys.stderr.write("Unexpected bao kv put response: missing version\n")
@@ -218,6 +241,50 @@ else:
 print(json.dumps(payload, separators=(",", ":")))
 PY
 )"
+put_rc=$?
+set -e
+
+if [[ "$put_rc" -ne 0 || -z "$NEW_VERSION" ]]; then
+  echo "ERROR: Failed to write new password to OpenBao secret/${SECRET_SUBPATH} (exit ${put_rc})." >&2
+  echo "Attempting automatic rollback of ${SERVICE} password to match KV version ${PREV_VERSION}..." >&2
+
+  set +e
+  apply_service_password "$SERVICE" "$TARGET_USER" "$PREV_PW_FILE"
+  rollback_rc=$?
+  set -e
+
+  if [[ "$rollback_rc" -eq 0 ]]; then
+    echo "Rollback succeeded: ${SERVICE} password was rolled back to match OpenBao secret/${SECRET_SUBPATH} version ${PREV_VERSION}. Credentials remain consistent." >&2
+    exit 1
+  fi
+
+  recovery_dir="${OPENBAO_DIR}/recovery"
+  mkdir -p "$recovery_dir"
+  chmod 700 "$recovery_dir"
+  timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  recovery_tmp="$(mktemp "${recovery_dir}/.failed-rotate-${SERVICE}-${timestamp}.XXXXXX")"
+  recovery_file="${recovery_dir}/failed-rotate-${SERVICE}-${timestamp}.pw"
+  if [[ -e "$recovery_file" ]]; then
+    recovery_file="${recovery_dir}/failed-rotate-${SERVICE}-${timestamp}-$$.pw"
+  fi
+  chmod 600 "$recovery_tmp"
+  cat "$NEW_PW_FILE" > "$recovery_tmp"
+  chmod 600 "$recovery_tmp"
+  mv "$recovery_tmp" "$recovery_file"
+  chmod 600 "$recovery_file"
+
+  echo "CRITICAL: Automatic rollback of ${SERVICE} password ALSO failed (exit ${rollback_rc})." >&2
+  echo "The generated password has been preserved (mode 0600, never printed) at:" >&2
+  echo "  ${recovery_file}" >&2
+  echo "Recovery steps:" >&2
+  echo "  1. Restore connectivity to OpenBao and ${SERVICE} pods." >&2
+  echo "  2. Once healthy, either re-apply the saved password so OpenBao and ${SERVICE} match:" >&2
+  echo "       bash scripts/openbao-rotate.sh ${SERVICE} --password-stdin < '${recovery_file}'" >&2
+  echo "     or restore the previous KV version ${PREV_VERSION} password in ${SERVICE}." >&2
+  echo "  3. After verifying credentials match and workloads restart cleanly, delete:" >&2
+  echo "       rm -f '${recovery_file}'" >&2
+  exit 1
+fi
 
 echo "Updated OpenBao secret/${SECRET_SUBPATH}: version ${PREV_VERSION} -> ${NEW_VERSION}."
 
