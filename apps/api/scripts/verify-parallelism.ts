@@ -2,18 +2,19 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { JobRequest } from "@jobs/shared";
+import { JobRequest, loadJobsSecrets } from "@jobs/shared";
 import { Client } from "pg";
 
 const { env } = process;
+const fileSecrets = loadJobsSecrets(env);
 const run = randomBytes(16);
 console.error("Run:", run.toString("hex"), "Payload prefix:", JSON.stringify([...run]));
 const db = new Client({
   host: env.POSTGRES_HOST,
   port: Number(env.POSTGRES_PORT),
-  user: env.POSTGRES_USER,
-  password: env.POSTGRES_PASSWORD,
-  database: env.POSTGRES_DB,
+  user: fileSecrets?.postgres.username ?? env.POSTGRES_USER,
+  password: fileSecrets?.postgres.password ?? env.POSTGRES_PASSWORD,
+  database: fileSecrets?.postgres.database ?? env.POSTGRES_DB,
   connectionTimeoutMillis: 5000,
   query_timeout: 5000,
 });

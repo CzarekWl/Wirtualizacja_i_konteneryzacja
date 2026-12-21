@@ -67,10 +67,18 @@ spec:
       {{- include "jobs.selectorLabels" (dict "component" "rabbitmq") | nindent 6 }}
   template:
     metadata:
+      annotations:
+        {{- include "jobs.openbaoCommonAnnotations" (dict "root" . "role" .Values.openbao.roles.rabbitmq "runAsUser" "100" "runAsGroup" "101") | nindent 8 }}
+        vault.hashicorp.com/agent-inject-secret-rabbitmq.conf: {{ .Values.openbao.secrets.rabbitmqPath | quote }}
+        vault.hashicorp.com/agent-inject-perms-rabbitmq.conf: "0400"
+        vault.hashicorp.com/error-on-missing-key-rabbitmq.conf: "true"
+        vault.hashicorp.com/agent-inject-template-rabbitmq.conf: |
+          {{- printf "{{- with secret %q -}}\ndefault_user = {{ .Data.data.username }}\ndefault_pass = {{ .Data.data.password }}\n{{ end -}}" .Values.openbao.secrets.rabbitmqPath | nindent 10 }}
       labels:
         {{- include "jobs.selectorLabels" (dict "component" "rabbitmq") | nindent 8 }}
         {{- include "jobs.labels" . | nindent 8 }}
     spec:
+      serviceAccountName: {{ .Values.openbao.roles.rabbitmq }}
       automountServiceAccountToken: false
       containers:
         - name: rabbitmq
@@ -97,16 +105,8 @@ spec:
                   fieldPath: metadata.name
             - name: RABBITMQ_NODENAME
               value: rabbit@$(POD_NAME)
-            - name: RABBITMQ_DEFAULT_USER
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: RABBITMQ_USER
-            - name: RABBITMQ_DEFAULT_PASS
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.secrets.existingSecret }}
-                  key: RABBITMQ_PASSWORD
+            - name: RABBITMQ_CONFIG_FILE
+              value: /vault/secrets/rabbitmq.conf
           startupProbe:
             exec:
               command: [rabbitmq-diagnostics, -q, check_running]
@@ -132,12 +132,13 @@ spec:
               subPath: enabled_plugins
               readOnly: true
             {{- end }}
-      {{- if .Values.monitoring.enabled }}
       volumes:
+        {{- if .Values.monitoring.enabled }}
         - name: rabbitmq-plugins
           configMap:
             name: rabbitmq-plugins
-      {{- end }}
+        {{- end }}
+        {{- include "jobs.openbaoVolumes" . | nindent 8 }}
   volumeClaimTemplates:
     - metadata:
         name: rabbitmq-data

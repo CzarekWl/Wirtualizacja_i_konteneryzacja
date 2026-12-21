@@ -2,13 +2,16 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { JobRequest, QUEUES } from "@jobs/shared";
+import { JobRequest, loadJobsSecrets, QUEUES } from "@jobs/shared";
 import { Client } from "pg";
 
 const ips = process.argv.slice(2);
 assert(ips.length === 5 && new Set(ips).size === 5, "Expected five worker pod IPs");
 const env = process.env;
-const auth = Buffer.from(`${env.RABBITMQ_USER}:${env.RABBITMQ_PASSWORD}`).toString("base64");
+const fileSecrets = loadJobsSecrets(env);
+const rabbitUser = fileSecrets?.rabbitmq.username ?? env.RABBITMQ_USER;
+const rabbitPassword = fileSecrets?.rabbitmq.password ?? env.RABBITMQ_PASSWORD;
+const auth = Buffer.from(`${rabbitUser}:${rabbitPassword}`).toString("base64");
 
 async function management<T>(path: string): Promise<T[]> {
   const response = await fetch(`http://${env.RABBITMQ_HOST}:15672/api/${path}`, {
@@ -53,9 +56,9 @@ const before = await waitForWorkers();
 const db = new Client({
   host: env.POSTGRES_HOST,
   port: Number(env.POSTGRES_PORT),
-  user: env.POSTGRES_USER,
-  password: env.POSTGRES_PASSWORD,
-  database: env.POSTGRES_DB,
+  user: fileSecrets?.postgres.username ?? env.POSTGRES_USER,
+  password: fileSecrets?.postgres.password ?? env.POSTGRES_PASSWORD,
+  database: fileSecrets?.postgres.database ?? env.POSTGRES_DB,
   connectionTimeoutMillis: 5000,
   query_timeout: 5000,
 });

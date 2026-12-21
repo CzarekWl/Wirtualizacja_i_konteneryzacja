@@ -5,3 +5,4 @@ export * from "./contracts.js";
 export * from "./messages.js";
 export * from "./metrics-server.js";
 export * from "./queues.js";
+export * from "./secrets-file.js";

@@ -1,6 +1,6 @@
 import process from "node:process";
 import { pathToFileURL } from "node:url";
-import { buildDatabaseUrl, buildRabbitMqUrl } from "@jobs/shared";
+import { JobsSecretsFileError, resolveConnectionUrls } from "@jobs/shared";
 import { processCsvStatsJob } from "./csv-stats.js";
 import { parseMetricsPort } from "./metrics.js";
 import { MissingJobHandlerError, runWorker, WorkerShutdownError } from "./worker.js";
@@ -10,23 +10,17 @@ export { SHARED_PACKAGE_NAME } from "@jobs/shared";
 export const SERVICE_NAME = "@jobs/worker";
 
 export async function main(): Promise<void> {
-  const databaseUrl =
-    process.env.DATABASE_URL ||
-    buildDatabaseUrl({
-      host: process.env.POSTGRES_HOST,
-      port: process.env.POSTGRES_PORT,
-      user: process.env.POSTGRES_USER,
-      password: process.env.POSTGRES_PASSWORD,
-      database: process.env.POSTGRES_DB,
-    });
-  const rabbitMqUrl =
-    process.env.RABBITMQ_URL ||
-    buildRabbitMqUrl({
-      host: process.env.RABBITMQ_HOST,
-      port: process.env.RABBITMQ_PORT,
-      user: process.env.RABBITMQ_USER,
-      password: process.env.RABBITMQ_PASSWORD,
-    });
+  let databaseUrl: string | undefined;
+  let rabbitMqUrl: string | undefined;
+  try {
+    ({ databaseUrl, rabbitMqUrl } = resolveConnectionUrls(process.env));
+  } catch (error) {
+    console.error(
+      error instanceof JobsSecretsFileError ? error.message : "Failed to load credentials",
+    );
+    process.exitCode = 1;
+    return;
+  }
 
   if (!databaseUrl || !rabbitMqUrl) {
     console.error(

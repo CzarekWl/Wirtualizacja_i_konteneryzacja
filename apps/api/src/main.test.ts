@@ -1,4 +1,7 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -31,6 +34,7 @@ import { startServer } from "./index.js";
 const originalEnv = {
   PORT: process.env.PORT,
   METRICS_PORT: process.env.METRICS_PORT,
+  JOBS_SECRETS_FILE: process.env.JOBS_SECRETS_FILE,
   DATABASE_URL: process.env.DATABASE_URL,
   POSTGRES_HOST: process.env.POSTGRES_HOST,
   POSTGRES_PORT: process.env.POSTGRES_PORT,
@@ -418,5 +422,65 @@ describe("API server startup", () => {
         blocker.close((error) => (error ? reject(error) : resolve())),
       );
     }
+  });
+
+  it("loads credentials from JOBS_SECRETS_FILE with precedence over env credentials", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "api-secrets-test-"));
+    try {
+      const secretsFile = join(dir, "jobs.json");
+      writeFileSync(
+        secretsFile,
+        JSON.stringify({
+          postgres: { username: "vault-pg", password: "pg/secret", database: "jobs" },
+          rabbitmq: { username: "vault-rmq", password: "rmq@secret" },
+        }),
+        "utf8",
+      );
+
+      process.env.PORT = "0";
+      process.env.JOBS_SECRETS_FILE = secretsFile;
+      process.env.POSTGRES_HOST = "postgres";
+      process.env.POSTGRES_PORT = "5432";
+      process.env.RABBITMQ_HOST = "rabbitmq";
+      process.env.RABBITMQ_PORT = "5672";
+      process.env.DATABASE_URL = "postgresql://ignored:ignored@ignored:5432/ignored";
+      process.env.RABBITMQ_URL = "amqp://ignored:ignored@ignored:5672";
+
+      const { server, shutdown } = startServer();
+      try {
+        if (!server.listening) {
+          await new Promise<void>((resolve) => server.once("listening", resolve));
+        }
+
+        expect(Pool).toHaveBeenCalledWith({
+          connectionString: "postgresql://vault-pg:pg%2Fsecret@postgres:5432/jobs",
+          connectionTimeoutMillis: 5_000,
+        });
+        expect(publisherFactory).toHaveBeenCalledExactlyOnceWith(
+          "amqp://vault-rmq:rmq%40secret@rabbitmq:5672",
+        );
+
+        const closed = new Promise<void>((resolve) => server.once("close", resolve));
+        shutdown();
+        await closed;
+      } finally {
+        if (server.listening) {
+          shutdown();
+          await new Promise<void>((resolve) => server.close(() => resolve()));
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails without falling back to env when JOBS_SECRETS_FILE is missing", () => {
+    process.env.JOBS_SECRETS_FILE = "/nonexistent/path/jobs.json";
+    process.env.DATABASE_URL = "postgresql://jobs:jobs@127.0.0.1:5432/jobs";
+
+    expect(() => startServer()).toThrow(
+      'Failed to read secrets file "/nonexistent/path/jobs.json"',
+    );
+    expect(Pool).not.toHaveBeenCalled();
   });
 });

@@ -235,9 +235,30 @@ flowchart LR
   Prom -. "ServiceMonitor :15692/metrics/per-object" .-> RMQ
 ```
 
-### Quick start (one command)
+### Quick start
 
-Make sure `.env` exists (`cp .env.example .env` and fill in credentials), then start the entire local Kubernetes stack (Minikube, local Docker images, `jobs-secrets`, Prometheus and Grafana via `kube-prometheus-stack`, and the `helm/jobs` release managed by Terraform):
+Kubernetes workloads load credentials from **OpenBao** (single-node Raft in namespace `openbao`) via
+the init-only Agent Injector rather than from Kubernetes Secrets. Docker Compose continues to use
+`.env` directly.
+
+First-time OpenBao bootstrap (once per cluster — see [docs/openbao/README.md](./docs/openbao/README.md)
+for full details, rotation, snapshots, and troubleshooting):
+
+```sh
+minikube start -p jobs --driver=docker --cpus=2 --memory=6144
+terraform -chdir=terraform/openbao init
+terraform -chdir=terraform/openbao apply -target=kubernetes_namespace_v1.openbao -var="kube_context=jobs"
+pnpm openbao:tls
+terraform -chdir=terraform/openbao apply -var="kube_context=jobs"
+pnpm openbao:init
+pnpm openbao:unseal
+pnpm openbao:configure
+pnpm openbao:secrets   # uploads credentials from .env into OpenBao KV v2
+```
+
+Once OpenBao is initialized, unsealed, and populated, deploy or update the Jobs stack (Minikube,
+local Docker images, Prometheus and Grafana via `kube-prometheus-stack`, and the `helm/jobs`
+release managed by Terraform):
 
 ```sh
 pnpm k8s:up
@@ -248,7 +269,8 @@ Optional overrides:
 ```sh
 MONITORING_ENABLED=false pnpm k8s:up              # skip Prometheus stack
 MINIKUBE_CPUS=4 MINIKUBE_MEMORY=8192 pnpm k8s:up  # increase cluster resources
-pnpm k8s:down                                     # delete the Minikube cluster
+pnpm openbao:snapshot                             # back up OpenBao Raft state before destructive actions
+pnpm k8s:down                                     # delete the Minikube cluster (warns & confirms; deletes OpenBao PVC too)
 ```
 
 Access services locally via port-forward:
@@ -260,7 +282,7 @@ kubectl --context jobs -n monitoring port-forward svc/kube-prometheus-stack-prom
 ```
 
 > [!NOTE]
-> `/metrics` on both the API and worker is served on a dedicated internal port (`METRICS_PORT=9100`), never on the public API port (`3000`). Credentials are loaded from `.env` into `jobs-secrets` (base64-encoded, not encrypted; local Minikube only) so they are never written to Terraform state. PostgreSQL and RabbitMQ initialize their stored passwords only once on an empty volume, and pods read `secretKeyRef` only at startup — to change credentials locally, recreate the cluster with `pnpm k8s:down && pnpm k8s:up`.
+> `/metrics` on both the API and worker is served on a dedicated internal port (`METRICS_PORT=9100`), never on the public API port (`3000`). No application credentials are stored in Kubernetes Secrets or Terraform state; workloads receive short-lived in-memory files from OpenBao at startup. After restarting Minikube (`minikube stop`/`start`), run `pnpm openbao:unseal` before `pnpm k8s:up`. To rotate passwords without recreating the cluster, run `pnpm openbao:rotate -- postgres` or `pnpm openbao:rotate -- rabbitmq` (see [docs/openbao/README.md](./docs/openbao/README.md)).
 
 ### Worker failure and recovery (TEST-4, #39)
 
@@ -441,7 +463,7 @@ zero when consumers keep up. Check `jobs.retry` and `jobs.dead` for failures.
 Open psql and enter the printed numeric run ID when prompted:
 
 ```sh
-kubectl --context jobs -n jobs exec -it postgres-0 -- sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+kubectl --context jobs -n jobs exec -it postgres-0 -- sh -c 'psql -X -U "$(cat "$POSTGRES_USER_FILE")" -d "$(cat "$POSTGRES_DB_FILE")"'
 ```
 
 ```sql
@@ -482,8 +504,9 @@ cluster and can destroy persistent data.
 
 The chart in `helm/jobs` packages the application and its Kubernetes
 dependencies. See the [Helm chart README](./helm/jobs/README.md) for local
-Minikube image preparation, Secret generation, installation, validation, and
-cleanup instructions.
+Minikube image preparation, OpenBao prerequisites, installation, validation,
+and cleanup instructions, and [docs/openbao/README.md](./docs/openbao/README.md)
+for OpenBao setup and operations.
 
 ## Integration and end-to-end tests
 

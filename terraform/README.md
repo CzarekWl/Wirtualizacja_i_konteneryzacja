@@ -5,11 +5,14 @@ Terraform installs the local chart from `../helm/jobs`. The `namespace` and
 `worker_replicas` input defaults to the chart's three workers and must be a
 positive integer.
 
-The chart requires the externally generated `jobs-secrets` Secret in its
-release namespace. It does not create credentials, and Terraform does not
-manage them. The namespace must exist before the Secret script can apply the
-Secret, so bootstrap the Terraform-managed namespace first. Both Terraform
-commands below use the same `terraform/` working directory and state.
+The chart relies on OpenBao (deployed independently via `terraform/openbao/`)
+and the public `openbao-ca` ConfigMap in its release namespace to inject
+credentials at pod startup. It does not create credentials, and Terraform does
+not manage them. The namespace must exist before `scripts/openbao-tls.sh` can
+sync the `openbao-ca` ConfigMap into it, so bootstrap the Terraform-managed
+namespace first. See [docs/openbao/README.md](../docs/openbao/README.md) for
+the full OpenBao setup workflow. Both Terraform commands below use the same
+`terraform/` working directory and state.
 
 For the local deployment, from the repository root, start the Minikube `jobs`
 profile with its agreed memory allocation and prepare the local images. Ensure
@@ -36,12 +39,14 @@ terraform -chdir=terraform apply \
   -var="release_name=jobs"
 ```
 
-Generate `jobs-secrets` in that namespace using the existing K8S-6 script.
+Sync the public OpenBao CA ConfigMap (`openbao-ca`) into that namespace and
+ensure OpenBao is unsealed and populated (`pnpm openbao:unseal`,
+`pnpm openbao:configure`, `pnpm openbao:secrets`):
 
 ```sh
 K8S_CONTEXT=jobs \
-K8S_NAMESPACE=jobs \
-  bash scripts/k8s-secrets.sh
+JOBS_NAMESPACE=jobs \
+  bash scripts/openbao-tls.sh
 ```
 
 Review the plan, then deploy and scale the release through Terraform:
@@ -90,5 +95,6 @@ helm list -A
 kubectl --context jobs get namespaces
 ```
 
-Credentials must remain in the ignored `.env` file and Kubernetes Secret. Do
-not add them to Terraform inputs, state, or committed tfvars files.
+Credentials must remain in OpenBao (and the ignored `.env` file for local
+Docker Compose). Do not add them to Kubernetes Secrets, Terraform inputs,
+state, or committed tfvars files.
