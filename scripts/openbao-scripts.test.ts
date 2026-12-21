@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -66,6 +66,16 @@ if cmd:
             sys.stdout.write(json.dumps({"unseal_keys_b64": [], "root_token": ""}))
             save_state()
             sys.exit(0)
+        if behavior == "emit_then_fail":
+            payload = state.get("initPayload") or {
+                "unseal_keys_b64": ["key1", "key2", "key3"],
+                "root_token": state.get("rootToken", "s.mock-root-token"),
+            }
+            sys.stdout.write(json.dumps(payload))
+            sys.stderr.write("error: connection lost after init output\\n")
+            state["initialized"] = True
+            save_state()
+            sys.exit(1)
         payload = state.get("initPayload") or {
             "unseal_keys_b64": ["key1", "key2", "key3"],
             "root_token": state.get("rootToken", "s.mock-root-token"),
@@ -88,9 +98,24 @@ if cmd:
 
         if bao_args[:3] == ["kv", "metadata", "get"]:
             subpath = bao_args[-1]
+            meta_err = state.get("metadataError")
+            if isinstance(meta_err, dict):
+                meta_err = meta_err.get(subpath)
+            if meta_err == "permission_denied":
+                sys.stderr.write("Error making API request.\\nCode: 403. Errors:\\n* permission denied\\n")
+                save_state()
+                sys.exit(2)
+            if meta_err == "invalid_json":
+                sys.stdout.write("{not-valid-json")
+                save_state()
+                sys.exit(0)
+            if meta_err == "network_error":
+                sys.stderr.write("Unable to connect to the server: dial tcp: i/o timeout\\n")
+                save_state()
+                sys.exit(1)
             entry = state.get("secrets", {}).get(subpath)
             if not entry:
-                sys.stderr.write("No value found\\n")
+                sys.stderr.write(f"No value found at secret/metadata/{subpath}\\n")
                 save_state()
                 sys.exit(2)
             ver = str(entry["version"])
@@ -110,9 +135,13 @@ if cmd:
 
         if bao_args[:2] == ["kv", "get"]:
             subpath = bao_args[-1]
+            if state.get("failRereadAfterKvPut") and state.get("kvPutAttempted"):
+                sys.stderr.write("simulated OpenBao kv get failure after kv put\\n")
+                save_state()
+                sys.exit(1)
             entry = state.get("secrets", {}).get(subpath)
             if not entry:
-                sys.stderr.write("No value found\\n")
+                sys.stderr.write(f"No value found at secret/data/{subpath}\\n")
                 save_state()
                 sys.exit(2)
             doc = {
@@ -131,32 +160,60 @@ if cmd:
 
         if bao_args[:2] == ["kv", "put"]:
             subpath = bao_args[-1] if bao_args[-1] != "-" else bao_args[-2]
+            state["kvPutAttempted"] = True
+            cas_expected = None
+            for arg in bao_args:
+                if arg.startswith("-cas="):
+                    cas_expected = int(arg.split("=", 1)[1])
+            concurrent = state.pop("simulateConcurrentWriteBeforeKvPut", None)
+            if concurrent and concurrent.get("subpath") == subpath:
+                secrets = state.setdefault("secrets", {})
+                prev_c = secrets.get(subpath)
+                bumped = (prev_c["version"] if prev_c else 0) + 1
+                secrets[subpath] = {
+                    "version": bumped,
+                    "data": concurrent["data"],
+                    "deletion_time": "",
+                    "destroyed": False,
+                }
             if state.get("failKvPut"):
                 sys.stderr.write("simulated OpenBao kv put failure\\n")
                 save_state()
                 sys.exit(1)
-            payload = json.loads(rest.strip())
             secrets = state.setdefault("secrets", {})
             prev = secrets.get(subpath)
-            new_version = (prev["version"] if prev else 0) + 1
+            current_ver = prev["version"] if prev else 0
+            if cas_expected is not None and cas_expected != current_ver:
+                sys.stderr.write(
+                    f"Error writing data to secret/data/{subpath}: check-and-set parameter did not match the current version\\n"
+                )
+                save_state()
+                sys.exit(2)
+            payload = json.loads(rest.strip())
+            new_version = current_ver + 1
             secrets[subpath] = {
                 "version": new_version,
                 "data": payload,
                 "deletion_time": "",
                 "destroyed": False,
             }
+            if state.get("commitThenFailKvPut"):
+                sys.stderr.write("simulated lost response after kv put commit\\n")
+                save_state()
+                sys.exit(1)
             sys.stdout.write(json.dumps({"data": {"version": new_version}}))
             save_state()
             sys.exit(0)
 
     if cmd[:2] == ["sh", "-c"] and "psql " in cmd[2]:
         sql = sys.stdin.read()
-        match = re.search(r"WITH PASSWORD '((?:''|[^'])*)'", sql)
+        match = re.search(r"""ALTER ROLE "((?:""|[^"])*)" WITH PASSWORD '((?:''|[^'])*)'""", sql)
         if not match:
             sys.stderr.write("invalid SQL statement\\n")
             save_state()
             sys.exit(1)
-        pw = match.group(1).replace("''", "'")
+        role = match.group(1).replace('""', '"')
+        pw = match.group(2).replace("''", "'")
         updates = state.setdefault("serviceUpdates", {}).setdefault("postgres", [])
         if len(updates) >= 1 and state.get("failRollback"):
             sys.stderr.write("simulated postgres rollback failure\\n")
@@ -164,11 +221,17 @@ if cmd:
             sys.exit(1)
         updates.append(pw)
         state.setdefault("servicePasswords", {})["postgres"] = pw
+        state.setdefault("serviceUsers", {})["postgres"] = role
+        if state.get("commitThenFailServiceUpdate"):
+            sys.stderr.write("simulated connection drop after postgres ALTER ROLE\\n")
+            save_state()
+            sys.exit(1)
         save_state()
         sys.exit(0)
 
     if cmd[:2] == ["rabbitmqctl", "change_password"]:
         pw = sys.stdin.read().rstrip("\\r\\n")
+        user = cmd[2] if len(cmd) > 2 else ""
         updates = state.setdefault("serviceUpdates", {}).setdefault("rabbitmq", [])
         if len(updates) >= 1 and state.get("failRollback"):
             sys.stderr.write("simulated rabbitmq rollback failure\\n")
@@ -176,6 +239,11 @@ if cmd:
             sys.exit(1)
         updates.append(pw)
         state.setdefault("servicePasswords", {})["rabbitmq"] = pw
+        state.setdefault("serviceUsers", {})["rabbitmq"] = user
+        if state.get("commitThenFailServiceUpdate"):
+            sys.stderr.write("simulated connection drop after rabbitmq change_password\\n")
+            save_state()
+            sys.exit(1)
         save_state()
         sys.exit(0)
 
@@ -221,12 +289,26 @@ interface MockState {
   rootToken: string;
   initialized?: boolean;
   sealed?: boolean;
-  initBehavior?: "valid" | "fail_empty" | "invalid_json" | "missing_keys";
+  initBehavior?: "valid" | "fail_empty" | "invalid_json" | "missing_keys" | "emit_then_fail";
   initPayload?: { unseal_keys_b64: string[]; root_token: string };
   secrets?: Record<string, MockSecret>;
   servicePasswords?: Record<string, string>;
+  serviceUsers?: Record<string, string>;
   serviceUpdates?: Record<string, string[]>;
+  metadataError?:
+    | "permission_denied"
+    | "invalid_json"
+    | "network_error"
+    | Record<string, "permission_denied" | "invalid_json" | "network_error">;
   failKvPut?: boolean;
+  commitThenFailKvPut?: boolean;
+  failRereadAfterKvPut?: boolean;
+  kvPutAttempted?: boolean;
+  commitThenFailServiceUpdate?: boolean;
+  simulateConcurrentWriteBeforeKvPut?: {
+    subpath: string;
+    data: Record<string, string>;
+  };
   failRollback?: boolean;
   failRolloutStatus?: boolean;
   hasLegacyJobsSecret?: boolean;
@@ -541,6 +623,275 @@ describe("openbao-rotate.sh", () => {
     expect(result.stderr).toContain(recoveryFile);
     assertNoSecretsLeaked(result, state, [rootToken, oldPw, newPw]);
   });
+
+  it("reconciles committed KV write after lost kv put response and completes rollout without rolling back", () => {
+    const rootToken = "s.super-secret-root-token-reconcile";
+    const oldPw = "OldPostgresReconcile1!";
+    const newPw = "NewPostgresReconcile2!";
+    const harness = createHarness({
+      rootToken,
+      commitThenFailKvPut: true,
+      secrets: {
+        "jobs/postgres": {
+          version: 1,
+          data: { username: "jobs_user", password: oldPw, database: "jobs_db" },
+        },
+      },
+      servicePasswords: { postgres: oldPw },
+    });
+
+    const result = harness.runScript("openbao-rotate.sh", ["postgres", "--password-stdin"], {
+      stdin: `${newPw}\n`,
+    });
+    const state = harness.readState();
+
+    expect(result.status).toBe(0);
+    expect(state.serviceUpdates?.postgres).toEqual([newPw]);
+    expect(state.servicePasswords?.postgres).toBe(newPw);
+    expect(state.secrets?.["jobs/postgres"]?.version).toBe(2);
+    expect(state.secrets?.["jobs/postgres"]?.data.password).toBe(newPw);
+    expect(
+      state.calls?.some(
+        (call) =>
+          call.includes("rollout") &&
+          call.includes("restart") &&
+          call.includes("deploy/api") &&
+          call.includes("deploy/worker"),
+      ),
+    ).toBe(true);
+    expect(existsSync(join(harness.openbaoDir, "recovery"))).toBe(false);
+    expect(result.stderr).toContain("already committed version 2");
+    assertNoSecretsLeaked(result, state, [rootToken, oldPw, newPw]);
+  });
+
+  it("leaves backing service untouched and saves recovery file when kv put and re-read both fail", () => {
+    const rootToken = "s.super-secret-root-token-unreachable";
+    const oldPw = "OldPostgresUnreach1!";
+    const newPw = "NewPostgresUnreach2!";
+    const harness = createHarness({
+      rootToken,
+      failKvPut: true,
+      failRereadAfterKvPut: true,
+      secrets: {
+        "jobs/postgres": {
+          version: 2,
+          data: { username: "jobs_user", password: oldPw, database: "jobs_db" },
+        },
+      },
+      servicePasswords: { postgres: oldPw },
+    });
+
+    const result = harness.runScript("openbao-rotate.sh", ["postgres", "--password-stdin"], {
+      stdin: `${newPw}\n`,
+    });
+    const state = harness.readState();
+
+    expect(result.status).not.toBe(0);
+    expect(state.serviceUpdates?.postgres).toEqual([newPw]);
+    expect(state.servicePasswords?.postgres).toBe(newPw);
+    expect(state.calls?.some((call) => call.includes("rollout"))).toBe(false);
+
+    const recoveryDir = join(harness.openbaoDir, "recovery");
+    expect(existsSync(recoveryDir)).toBe(true);
+    const files = readdirSync(recoveryDir);
+    expect(files).toHaveLength(1);
+    const recoveryFile = join(recoveryDir, files[0]);
+    expect(statSync(recoveryFile).mode & 0o777).toBe(0o600);
+    expect(readFileSync(recoveryFile, "utf8")).toBe(newPw);
+    expect(result.stderr).toContain(recoveryFile);
+    expect(result.stderr).toContain("UNTOUCHED");
+    assertNoSecretsLeaked(result, state, [rootToken, oldPw, newPw]);
+  });
+
+  it("preserves whitespace in postgres database and username metadata during rotation", () => {
+    const rootToken = "s.super-secret-root-token-ws";
+    const oldPw = "OldWsPostgresPass123!";
+    const newPw = "NewWsPostgresPass456!";
+    const harness = createHarness({
+      rootToken,
+      secrets: {
+        "jobs/postgres": {
+          version: 1,
+          data: {
+            username: "jobs user",
+            password: oldPw,
+            database: "jobs db",
+            extra_field: "keep me",
+          },
+        },
+      },
+      servicePasswords: { postgres: oldPw },
+    });
+
+    const result = harness.runScript("openbao-rotate.sh", ["postgres", "--password-stdin"], {
+      stdin: `${newPw}\n`,
+    });
+    const state = harness.readState();
+
+    expect(result.status).toBe(0);
+    expect(state.serviceUsers?.postgres).toBe("jobs user");
+    expect(state.servicePasswords?.postgres).toBe(newPw);
+    expect(state.secrets?.["jobs/postgres"]).toEqual({
+      version: 2,
+      data: {
+        username: "jobs user",
+        password: newPw,
+        database: "jobs db",
+        extra_field: "keep me",
+      },
+      deletion_time: "",
+      destroyed: false,
+    });
+    assertNoSecretsLeaked(result, state, [rootToken, oldPw, newPw]);
+  });
+
+  it("passes -cas=<PREV_VERSION> and aborts with recovery file on concurrent KV conflict", () => {
+    const rootToken = "s.super-secret-root-token-cas-conflict";
+    const oldPw = "OldCasPostgresPass123!";
+    const concurrentPw = "ConcurrentPostgresPass999!";
+    const newPw = "AttemptedCasPass456!";
+    const harness = createHarness({
+      rootToken,
+      secrets: {
+        "jobs/postgres": {
+          version: 2,
+          data: { username: "jobs_user", password: oldPw, database: "jobs_db" },
+        },
+      },
+      servicePasswords: { postgres: oldPw },
+      simulateConcurrentWriteBeforeKvPut: {
+        subpath: "jobs/postgres",
+        data: { username: "jobs_user", password: concurrentPw, database: "jobs_db" },
+      },
+    });
+
+    const result = harness.runScript("openbao-rotate.sh", ["postgres", "--password-stdin"], {
+      stdin: `${newPw}\n`,
+    });
+    const state = harness.readState();
+
+    expect(result.status).not.toBe(0);
+    expect(
+      state.calls?.some(
+        (call) => call.includes("kv") && call.includes("put") && call.includes("-cas=2"),
+      ),
+    ).toBe(true);
+    expect(state.secrets?.["jobs/postgres"]?.version).toBe(3);
+    expect(state.secrets?.["jobs/postgres"]?.data.password).toBe(concurrentPw);
+    expect(state.serviceUpdates?.postgres).toEqual([newPw]);
+    expect(state.calls?.some((call) => call.includes("rollout"))).toBe(false);
+
+    const recoveryDir = join(harness.openbaoDir, "recovery");
+    const files = readdirSync(recoveryDir);
+    expect(files).toHaveLength(1);
+    const recoveryFile = join(recoveryDir, files[0]);
+    expect(statSync(recoveryFile).mode & 0o777).toBe(0o600);
+    expect(readFileSync(recoveryFile, "utf8")).toBe(newPw);
+    expect(result.stderr).toContain("conflict");
+    expect(result.stderr).toContain(recoveryFile);
+    assertNoSecretsLeaked(result, state, [rootToken, oldPw, concurrentPw, newPw]);
+  });
+
+  it("preserves recovery file and skips OpenBao/rollout on ambiguous backing-service failure", () => {
+    const rootToken = "s.super-secret-root-token-svc-ambig";
+    const oldPw = "OldAmbigPostgres123!";
+    const newPw = "NewAmbigPostgres456!";
+    const harness = createHarness({
+      rootToken,
+      commitThenFailServiceUpdate: true,
+      secrets: {
+        "jobs/postgres": {
+          version: 4,
+          data: { username: "jobs_user", password: oldPw, database: "jobs_db" },
+        },
+      },
+      servicePasswords: { postgres: oldPw },
+    });
+
+    const result = harness.runScript("openbao-rotate.sh", ["postgres", "--password-stdin"], {
+      stdin: `${newPw}\n`,
+    });
+    const state = harness.readState();
+
+    expect(result.status).not.toBe(0);
+    expect(state.secrets?.["jobs/postgres"]?.version).toBe(4);
+    expect(state.secrets?.["jobs/postgres"]?.data.password).toBe(oldPw);
+    expect(state.calls?.some((call) => call.includes("kv") && call.includes("put"))).toBe(false);
+    expect(state.calls?.some((call) => call.includes("rollout"))).toBe(false);
+
+    const recoveryDir = join(harness.openbaoDir, "recovery");
+    const files = readdirSync(recoveryDir);
+    expect(files).toHaveLength(1);
+    const recoveryFile = join(recoveryDir, files[0]);
+    expect(statSync(recoveryFile).mode & 0o777).toBe(0o600);
+    expect(readFileSync(recoveryFile, "utf8")).toBe(newPw);
+    expect(result.stderr).toContain(recoveryFile);
+    expect(result.stderr).toContain("uncertain");
+    assertNoSecretsLeaked(result, state, [rootToken, oldPw, newPw]);
+  });
+
+  it("fails fast when per-service flock is already held", async () => {
+    const rootToken = "s.super-secret-root-token-lock";
+    const oldPw = "OldLockedPostgres123!";
+    const newPw = "NewLockedPostgres456!";
+    const harness = createHarness({
+      rootToken,
+      secrets: {
+        "jobs/postgres": {
+          version: 1,
+          data: { username: "jobs_user", password: oldPw, database: "jobs_db" },
+        },
+      },
+      servicePasswords: { postgres: oldPw },
+    });
+    writeFileSync(
+      harness.envFile,
+      [
+        "POSTGRES_USER=jobs_user",
+        "POSTGRES_DB=jobs_db",
+        `POSTGRES_PASSWORD=${newPw}`,
+        "RABBITMQ_USER=jobs",
+        "RABBITMQ_PASSWORD=SafeRabbitLockPass123",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const lockDir = join(harness.openbaoDir, "locks");
+    mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+    const lockFile = join(lockDir, "jobs-postgres.lock");
+    writeFileSync(lockFile, "", { mode: 0o600 });
+
+    const holder = spawn("flock", ["-x", lockFile, "sh", "-c", "echo LOCKED; sleep 30"], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await new Promise<void>((resolveReady, rejectReady) => {
+      holder.stdout.once("data", () => resolveReady());
+      holder.once("error", rejectReady);
+      holder.once("exit", (code) => rejectReady(new Error(`flock holder exited early: ${code}`)));
+    });
+
+    try {
+      const rotateRes = harness.runScript("openbao-rotate.sh", ["postgres", "--password-stdin"], {
+        stdin: `${newPw}\n`,
+      });
+      const stateAfterRotate = harness.readState();
+      expect(rotateRes.status).not.toBe(0);
+      expect(rotateRes.stderr).toContain("already in progress");
+      expect(stateAfterRotate.calls ?? []).toHaveLength(0);
+      assertNoSecretsLeaked(rotateRes, stateAfterRotate, [rootToken, oldPw, newPw]);
+
+      const putRes = harness.runScript("openbao-put-secrets.sh");
+      const stateAfterPut = harness.readState();
+      expect(putRes.status).not.toBe(0);
+      expect(putRes.stderr).toContain("already in progress");
+      expect(stateAfterPut.calls?.some((call) => call.includes("kv") && call.includes("put"))).toBe(
+        false,
+      );
+      assertNoSecretsLeaked(putRes, stateAfterPut, [rootToken, oldPw, newPw]);
+    } finally {
+      holder.kill("SIGTERM");
+    }
+  });
 });
 
 describe("openbao-put-secrets.sh", () => {
@@ -581,9 +932,18 @@ describe("openbao-put-secrets.sh", () => {
     expect(first.stdout).toContain("secret/jobs/rabbitmq: written (version 1)");
     expect(stateAfterFirst.secrets?.["jobs/postgres"]?.data.password).toBe(rotatedPgPw);
     expect(stateAfterFirst.secrets?.["jobs/rabbitmq"]?.data.password).toBe(rmqPw);
+    expect(
+      stateAfterFirst.calls?.some(
+        (call) =>
+          call.includes("kv") &&
+          call.includes("put") &&
+          call.includes("-cas=0") &&
+          call.includes("jobs/rabbitmq"),
+      ),
+    ).toBe(true);
     assertNoSecretsLeaked(first, stateAfterFirst, [rootToken, rotatedPgPw, stalePgPw, rmqPw]);
 
-    // 2. Deleted secret should be written again without --force.
+    // 2. Deleted secret should be written again without --force using -cas=<current_version>.
     harness.writeState({
       ...stateAfterFirst,
       calls: [],
@@ -604,9 +964,19 @@ describe("openbao-put-secrets.sh", () => {
     expect(second.stdout).toContain("secret/jobs/postgres: already exists (version 3) — skipped");
     expect(second.stdout).toContain("secret/jobs/rabbitmq: written (version 2)");
     expect(stateAfterSecond.secrets?.["jobs/postgres"]?.data.password).toBe(rotatedPgPw);
+    expect(
+      stateAfterSecond.calls?.some(
+        (call) =>
+          call.includes("kv") &&
+          call.includes("put") &&
+          call.includes("-cas=1") &&
+          call.includes("jobs/rabbitmq"),
+      ),
+    ).toBe(true);
     assertNoSecretsLeaked(second, stateAfterSecond, [rootToken, rotatedPgPw, stalePgPw, rmqPw]);
 
-    // 3. --force overwrites even active secrets.
+    // 3. --force overwrites even active secrets and omits -cas.
+    harness.writeState({ ...stateAfterSecond, calls: [] });
     const third = harness.runScript("openbao-put-secrets.sh", ["--force"]);
     const stateAfterThird = harness.readState();
 
@@ -614,7 +984,96 @@ describe("openbao-put-secrets.sh", () => {
     expect(third.stdout).toContain("secret/jobs/postgres: written (version 4)");
     expect(third.stdout).toContain("secret/jobs/rabbitmq: written (version 3)");
     expect(stateAfterThird.secrets?.["jobs/postgres"]?.data.password).toBe(stalePgPw);
+    expect(
+      stateAfterThird.calls?.some(
+        (call) =>
+          call.includes("kv") &&
+          call.includes("put") &&
+          call.some((arg) => arg.startsWith("-cas=")),
+      ),
+    ).toBe(false);
     assertNoSecretsLeaked(third, stateAfterThird, [rootToken, rotatedPgPw, stalePgPw, rmqPw]);
+  });
+
+  it("fails closed without overwriting on metadata permission, network, and JSON errors", () => {
+    const rootToken = "s.super-secret-root-token-meta-err";
+    const existingPgPw = "ExistingPgSecretKeep123!";
+    const envPgPw = "EnvPgShouldNotWrite456!";
+    const modes = ["permission_denied", "network_error", "invalid_json"] as const;
+
+    for (const mode of modes) {
+      const harness = createHarness({
+        rootToken,
+        metadataError: { "jobs/postgres": mode },
+        secrets: {
+          "jobs/postgres": {
+            version: 2,
+            data: { username: "jobs_user", password: existingPgPw, database: "jobs_db" },
+          },
+        },
+      });
+      writeFileSync(
+        harness.envFile,
+        [
+          "POSTGRES_USER=jobs_user",
+          "POSTGRES_DB=jobs_db",
+          `POSTGRES_PASSWORD=${envPgPw}`,
+          "RABBITMQ_USER=jobs",
+          "RABBITMQ_PASSWORD=SafeRabbitEnvPass123",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const result = harness.runScript("openbao-put-secrets.sh");
+      const state = harness.readState();
+
+      expect(result.status).not.toBe(0);
+      expect(state.secrets?.["jobs/postgres"]?.version).toBe(2);
+      expect(state.secrets?.["jobs/postgres"]?.data.password).toBe(existingPgPw);
+      expect(state.calls?.some((call) => call.includes("kv") && call.includes("put"))).toBe(false);
+      assertNoSecretsLeaked(result, state, [rootToken, existingPgPw, envPgPw]);
+    }
+  });
+
+  it("fails on concurrent creation via -cas=0", () => {
+    const rootToken = "s.super-secret-root-token-put-cas0";
+    const concurrentPgPw = "ConcurrentCreatedPg123!";
+    const envPgPw = "EnvCreatedPg456!";
+    const harness = createHarness({
+      rootToken,
+      simulateConcurrentWriteBeforeKvPut: {
+        subpath: "jobs/postgres",
+        data: { username: "jobs_user", password: concurrentPgPw, database: "jobs_db" },
+      },
+    });
+    writeFileSync(
+      harness.envFile,
+      [
+        "POSTGRES_USER=jobs_user",
+        "POSTGRES_DB=jobs_db",
+        `POSTGRES_PASSWORD=${envPgPw}`,
+        "RABBITMQ_USER=jobs",
+        "RABBITMQ_PASSWORD=SafeRabbitCas0Pass123",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const result = harness.runScript("openbao-put-secrets.sh");
+    const state = harness.readState();
+
+    expect(result.status).not.toBe(0);
+    expect(state.secrets?.["jobs/postgres"]?.version).toBe(1);
+    expect(state.secrets?.["jobs/postgres"]?.data.password).toBe(concurrentPgPw);
+    expect(
+      state.calls?.some(
+        (call) =>
+          call.includes("kv") &&
+          call.includes("put") &&
+          call.includes("-cas=0") &&
+          call.includes("jobs/postgres"),
+      ),
+    ).toBe(true);
+    assertNoSecretsLeaked(result, state, [rootToken, concurrentPgPw, envPgPw]);
   });
 });
 
@@ -640,6 +1099,43 @@ describe("openbao-init.sh", () => {
     expect(readFileSync(preservedPath, "utf8")).toBe("NOT-VALID-JSON-INIT-SECRET");
     expect(result.stderr).toContain(preservedPath);
     assertNoSecretsLeaked(result, state, [rootToken, "NOT-VALID-JSON-INIT-SECRET"]);
+  });
+
+  it("preserves non-empty init output with mode 0600 when kubectl exec exits nonzero", () => {
+    const rootToken = "s.super-secret-root-token-init-drop";
+    const initKey = "secret-unseal-share-emit-fail";
+    const harness = createHarness(
+      {
+        rootToken,
+        initialized: false,
+        initBehavior: "emit_then_fail",
+        initPayload: {
+          unseal_keys_b64: [initKey],
+          root_token: rootToken,
+        },
+      },
+      { createInitFile: false },
+    );
+
+    const result = harness.runScript("openbao-init.sh");
+    const state = harness.readState();
+
+    expect(result.status).not.toBe(0);
+    const preserved = readdirSync(harness.openbaoDir).filter((name) =>
+      name.startsWith(".init.json."),
+    );
+    expect(preserved).toHaveLength(1);
+
+    const preservedPath = join(harness.openbaoDir, preserved[0]);
+    expect(statSync(preservedPath).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(preservedPath, "utf8"))).toEqual({
+      unseal_keys_b64: [initKey],
+      root_token: rootToken,
+    });
+    expect(result.stderr).toContain(preservedPath);
+    expect(result.stderr).toContain("may have succeeded");
+    expect(result.stderr).toContain("bao operator init -status");
+    assertNoSecretsLeaked(result, state, [rootToken, initKey]);
   });
 
   it("removes temporary init file when bao operator init itself fails with empty output", () => {

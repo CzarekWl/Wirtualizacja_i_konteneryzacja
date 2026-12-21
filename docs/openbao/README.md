@@ -141,7 +141,10 @@ secret/jobs/rabbitmq: written (version 1)
 Re-running `pnpm openbao:secrets` skips secrets that already have an active KV v2 version (checked
 via metadata only, without reading values) unless `--force` is passed. This prevents stale `.env`
 values from overwriting passwords that were rotated via `pnpm openbao:rotate` (which does not
-modify `.env`).
+modify `.env`). Metadata inspection fails closed: permission, transport, server, or JSON parse
+errors abort without writing instead of treating the secret as missing. Writes without `--force`
+are guarded by a per-service `flock` lock (`~/.openbao/jobs/locks/`) and KV v2 `-cas` (`-cas=0`
+for missing secrets, `-cas=<current_version>` for deleted/destroyed secrets).
 
 ### 8. Deploy the Jobs Stack
 
@@ -203,20 +206,35 @@ pnpm openbao:rotate -- postgres
 
 What `scripts/openbao-rotate.sh` performs (without printing passwords or passing them as CLI args):
 
-1. Generates a new 32-character URL-safe and Cuttlefish-safe random password (or reads one from
+1. Acquires a non-blocking per-service exclusive lock (`~/.openbao/jobs/locks/jobs-<service>.lock`
+   via `flock`, dir `0700`, file `0600`). In multi-operator production environments, serialize
+   rotations via CI/CD or a cluster job because `flock` coordinates only local invocations sharing
+   the same lock directory.
+2. Generates a new 32-character URL-safe and Cuttlefish-safe random password (or reads one from
    stdin when `--password-stdin` is passed).
-2. Updates the backing service **first**:
+3. Updates the backing service **first**:
    - PostgreSQL: pipes `ALTER ROLE ... WITH PASSWORD ...;` over stdin to `psql` on `postgres-0`.
    - RabbitMQ: pipes the new password over stdin to `rabbitmqctl change_password <user>` on
      `rabbitmq-0`.
-3. Writes the new KV v2 version to `secret/jobs/<service>` via stdin JSON.
-   - If writing to OpenBao fails after updating the backing service, the script automatically
-     rolls the backing service password back to match the previous KV v2 version and exits
-     non-zero so credentials remain consistent.
-   - If that automatic rollback **also** fails, the newly generated password is saved atomically
-     to `~/.openbao/jobs/recovery/failed-rotate-<service>-<UTC>.pw` (dir `0700`, file `0600`) and
-     its path and recovery steps are printed to stderr without printing the password.
-4. Runs `kubectl rollout restart deploy/api deploy/worker` and waits for both deployments to become
+   - If the backing-service command exits non-zero (uncertain outcome — the password may or may not
+     have changed), the script does **not** touch OpenBao or restart workloads. It atomically saves
+     the generated password to `~/.openbao/jobs/recovery/failed-rotate-<service>-<UTC>.pw` (dir
+     `0700`, file `0600`) and prints recovery instructions to stderr.
+4. Writes the new KV v2 version to `secret/jobs/<service>` via stdin JSON using
+   `-cas=<PREV_VERSION>` (preserving all existing fields such as `username` and `database`
+   verbatim, including whitespace).
+   - If `bao kv put` fails or returns no confirmed version, the script **re-reads** the secret from
+     OpenBao before deciding whether to roll back:
+     - **Committed** (version advanced and matches the new password and identity): proceeds to
+       Step 5 (`rollout restart`) without rolling back.
+     - **Unchanged** (confirmed at `PREV_VERSION` with the previous password): rolls back the
+       backing service password to match OpenBao and exits non-zero. If that rollback also fails,
+       it saves the new password to `recovery/` (`0600`) with recovery steps.
+     - **Conflict** (concurrent update changed the version to something else) or **unreachable**
+       (re-read failed or returned invalid JSON): leaves the backing service untouched (does **not**
+       blindly roll back), saves the new password to `recovery/` (`0600`), and prints explicit
+       reconciliation steps before exiting non-zero.
+5. Runs `kubectl rollout restart deploy/api deploy/worker` and waits for both deployments to become
    Ready.
 
 Verify after rotation:

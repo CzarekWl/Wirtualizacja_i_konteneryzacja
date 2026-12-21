@@ -56,6 +56,7 @@ elif [[ "$init_rc" -ne 2 ]]; then
 fi
 
 TMP_FILE="$(mktemp "${OPENBAO_DIR}/.init.json.XXXXXX")"
+INIT_INVOKED=false
 INIT_SUCCEEDED=false
 
 cleanup_tmp_file() {
@@ -63,12 +64,16 @@ cleanup_tmp_file() {
     return 0
   fi
 
-  if [[ "$INIT_SUCCEEDED" == "true" && -s "$TMP_FILE" ]]; then
+  if [[ "$INIT_INVOKED" == "true" && -s "$TMP_FILE" ]]; then
     chmod 600 "$TMP_FILE"
-    echo "WARNING: OpenBao init succeeded, but finalizing ${INIT_FILE} failed." >&2
+    if [[ "$INIT_SUCCEEDED" == "true" ]]; then
+      echo "WARNING: OpenBao init succeeded, but finalizing ${INIT_FILE} failed." >&2
+    else
+      echo "WARNING: OpenBao init command failed after emitting output; initialization may have succeeded." >&2
+    fi
     echo "Preserved raw init output (mode 0600, never printed) at:" >&2
     echo "  ${TMP_FILE}" >&2
-    echo "Inspect it securely and move it to ${INIT_FILE} once verified (do not re-run openbao:init)." >&2
+    echo "Inspect it safely and check 'bao operator init -status' before taking any action (do not re-run openbao:init blindly)." >&2
     return 0
   fi
 
@@ -78,6 +83,7 @@ cleanup_tmp_file() {
 trap cleanup_tmp_file EXIT
 chmod 600 "$TMP_FILE"
 
+INIT_INVOKED=true
 kubectl --context "$K8S_CONTEXT" --namespace "$OPENBAO_NAMESPACE" \
   exec "$OPENBAO_POD" -- \
   bao operator init \
