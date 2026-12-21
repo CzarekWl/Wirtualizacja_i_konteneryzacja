@@ -6,7 +6,7 @@
 
 ### 1. Stanowisko i dane
 
-- [ ] Użyj wydzielonego profilu lokalnego, domyślnych nazw i portów oraz czystych sesji bez nadpisanych zmiennych klastra, Terraform i OpenBao. Wyłącz nagrywanie, śledzenie poleceń i powiadomienia. W T1 sprawdź narzędzia, gałąź i wersje. Wymagane są Node.js ≥24.8, pnpm ≥12.21, Terraform ≥1.9, Docker z lokalnym daemonem i siecią hosta, Minikube (2 CPU, 6144 MB), Kubernetes v1.37.0 według README oraz przeglądarka. W tym scenariuszu używam też jq.
+- [ ] Użyj wydzielonego profilu lokalnego, domyślnych nazw i portów oraz czystych sesji bez nadpisanych zmiennych klastra, Terraform i OpenBao. Wyłącz nagrywanie, śledzenie poleceń i powiadomienia. W T1 sprawdź narzędzia, gałąź i wersje. Wymagane są Node.js ≥24.8, pnpm ≥12.21, Terraform ≥1.9, Docker z lokalnym daemonem i siecią hosta, Minikube (2 CPU, 6144 MB), Kubernetes v1.37.0 według README oraz przeglądarka. Potrzebujesz też `jq`. Jeśli chcesz skopiować dane logowania Grafany przez schowek w systemie Linux z X11, sprawdź dostępność `xclip` poleceniem `command -v xclip`. Jeśli nie zwróci ścieżki, użyj wcześniej zalogowanej sesji lub menedżera haseł.
 
 ```bash
 set +x
@@ -72,12 +72,20 @@ kubectl --context jobs -n openbao wait --for=condition=Ready pod --all --timeout
 pnpm k8s:up
 ```
 
-- [ ] **Opcjonalny zapis TEST-4** tylko na izolowanej instalacji, za zgodą na usunięcie jednego zajętego poda workera. Zarezerwuj kilkanaście minut. Możesz użyć istniejącego, sprawdzonego wyniku lub omówić kryteria bez uruchamiania testu. Przed testem poczekaj na stabilne repliki. Po zakończeniu także przy błędzie przywróć ustawienia domyślne ostatnim poleceniem.
+- [ ] **Opcjonalny zapis TEST-4** tylko na izolowanej instalacji, za zgodą na usunięcie jednego zajętego poda workera. Zarezerwuj kilkanaście minut. Możesz użyć istniejącego, sprawdzonego wyniku lub omówić kryteria bez uruchamiania testu. Przed testem poczekaj na stabilne repliki.
 
 ```bash
 TF_VAR_worker_failure_test=true pnpm k8s:up
 pnpm k8s:worker-failure | grep -E '^(Submitted job |Active first attempt on |Original pod gone after |Replacement Ready:|PASS: )' > "$DEMO/test4.txt" && grep '^PASS:' "$DEMO/test4.txt"
-TF_VAR_worker_failure_test=false pnpm k8s:up
+```
+
+- [ ] **Po włączeniu trybu TEST-4 zawsze przywróć domyślną konfigurację przed prezentacją**, również po błędzie lub przerwaniu testu przez Ctrl+C. Wykonaj poniższy blok osobno. Poczekaj na udany rollout i potwierdź, że ostatnie polecenie zwraca `true` (brak zmiennej `WORKER_FAILURE_TEST` w konfiguracji workera). Jeśli wdrożenie lub kontrola się nie powiedzie, usuń przyczynę i powtórz ten krok przed pokazem.
+
+```bash
+TF_VAR_worker_failure_test=false pnpm k8s:up &&
+  kubectl --context jobs -n jobs rollout status deploy/worker --timeout=120s &&
+  kubectl --context jobs -n jobs get deploy worker -o json |
+    jq -e 'all(.spec.template.spec.containers[].env[]?; .name != "WORKER_FAILURE_TEST")'
 ```
 
 - [ ] Po ostatnim wdrożeniu sprawdź gotowość. Oczekuj udanych rolloutów, trzech gotowych workerów i działającego monitoringu. Pomiń zakończone pody zadań instalacyjnych. Przy Pending sprawdź wolne zasoby i PVC.
@@ -104,7 +112,7 @@ kubectl --context jobs -n jobs port-forward svc/api 8080:3000
 pnpm k8s:grafana >/dev/null
 ```
 
-W T1 wykonuj pojedynczo, po każdej z dwóch pierwszych linii wklej do odpowiedniego pola w [Grafanie](http://127.0.0.1:3001/d/jobs-live/jobs-live), potem wyczyść schowek. Rób to wyłącznie poza transmisją.
+Tylko w wariancie z `xclip` wykonuj polecenia w T1 pojedynczo. Po każdej z dwóch pierwszych linii wklej do odpowiedniego pola w [Grafanie](http://127.0.0.1:3001/d/jobs-live/jobs-live), potem wyczyść schowek. Rób to wyłącznie poza transmisją.
 
 ```bash
 kubectl --context jobs -n monitoring get secret kube-prometheus-stack-grafana -o go-template='{{index .data "admin-user" | base64decode}}' | xclip -selection clipboard
