@@ -169,7 +169,7 @@ curl --request GET "$API_URL/health"
 
 ## Demo
 
-See the [Polish Kubernetes live demo and rehearsal checklist (TEST-5)](./docs/demo/TEST-5.md).
+See the [Polish getting-started guide for Docker Compose and Kubernetes, including the TEST-5 demo](./docs/demo/TEST-5.md).
 
 Submit 100 valid sum jobs to the local API:
 

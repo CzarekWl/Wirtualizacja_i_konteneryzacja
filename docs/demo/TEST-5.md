@@ -1,85 +1,387 @@
-# TEST-5 (#23) · Od żądania HTTP do wyniku w PostgreSQL
+# TEST-5 (#23) · Przetwarzanie zadań w Kubernetes
 
-**Plan 7 min 30 s. Próba na żywo pozostaje do wykonania.** Wszystkie czasy to budżety wraz z komentarzem. Użyj Bash w katalogu głównym repozytorium. T1 to jeden nieprzerwany terminal prezentera, T2–T4 utrzymują połączenia w tle, T5 służy do k6. Poza trzema poleceniami port-forward wszystkie bloki kończą działanie samodzielnie.
+Pełna demonstracja obejmuje Minikube, OpenBao, monitoring i test obciążeniowy. Do szybkiego sprawdzenia API wystarczy Docker Compose. Oba warianty mają osobne bazy i kolejki.
 
-## Lista przygotowań przed pokazem
+**Przepływ zadania** — API w Node.js i TypeScript zapisuje w PostgreSQL rekord `pending`, publikuje wiadomość w RabbitMQ i zwraca UUID. Jeden z workerów pobiera wiadomość z kolejki `jobs`, oblicza wynik, zapisuje go w bazie i potwierdza odbiór. Klient odczytuje wynik przez API.
 
-### 1. Stanowisko i dane
+## 1. Wymagania i przygotowanie
 
-- [ ] Użyj wydzielonego profilu lokalnego, domyślnych nazw i portów oraz czystych sesji bez nadpisanych zmiennych klastra, Terraform i OpenBao. Wyłącz nagrywanie, śledzenie poleceń i powiadomienia. W T1 sprawdź narzędzia, gałąź i wersje. Wymagane są Node.js ≥24.8, pnpm ≥12.21, Terraform ≥1.9, Docker z lokalnym daemonem i siecią hosta, Minikube (2 CPU, 6144 MB), Kubernetes v1.37.0 według README oraz przeglądarka. Potrzebujesz też `jq`. Jeśli chcesz skopiować dane logowania Grafany przez schowek w systemie Linux z X11, sprawdź dostępność `xclip` poleceniem `command -v xclip`. Jeśli nie zwróci ścieżki, użyj wcześniej zalogowanej sesji lub menedżera haseł.
+Polecenia wykonuj w Bash w katalogu głównym repozytorium. T1 to główny terminal. T2–T4 służą do niezależnych połączeń `port-forward`.
+
+Polecenia wdrożeniowe wykonuj pojedynczo. Po błędzie przerwij dany etap.
+
+| Zastosowanie     | Wymagania                                          |
+| ---------------- | -------------------------------------------------- |
+| Oba warianty     | Git, curl, jq, lokalny Docker z Compose (`--wait`) |
+| Skrypty projektu | Node.js ≥24.8.0, pnpm ≥12.21.0                     |
+| Klaster          | Minikube, kubectl, Terraform ≥1.9, Helm            |
+| Skrypty OpenBao  | OpenSSL, Python 3, flock                           |
+
+**Zasoby Minikube** — 2 CPU, 6144 MB RAM i trzy wolumeny po 1 GiB.
+Zarezerwuj też miejsce na obrazy i kompilację.
+
+Na Windows użyj [WSL2 z integracją Docker Desktop](https://docs.docker.com/desktop/features/wsl/).
+
+Test k6 wymaga [sieci hosta](https://docs.docker.com/engine/network/drivers/host/). W Docker Desktop włącz ją przed uruchomieniem klastra. Narzędzia kubectl i Docker muszą korzystać z tego samego lokalnego środowiska sieciowego.
+
+Jeśli repozytorium jest już sklonowane, pomiń pierwszy blok.
 
 ```bash
-set +x
-set -o pipefail
-git status -sb
-test "$(git branch --show-current)" = feat/test-5-demo-scenario
-git rev-parse HEAD origin/main
-command -v git node pnpm docker minikube kubectl helm terraform openssl python3 flock curl jq
-node -v
-pnpm -v
-terraform version
-docker info >/dev/null
-pnpm install --frozen-lockfile
-minikube profile list
-DEMO=$(mktemp -d)
+git clone https://github.com/CzarekWl/Wirtualizacja_i_konteneryzacja.git
+cd Wirtualizacja_i_konteneryzacja
 ```
 
-- [ ] Zatrzymaj przygotowania przy błędzie lub nieoczekiwanej gałęzi. Zachowaj katalog wskazany przez `$DEMO` w T1 do końca pokazu. Potrzebujesz uprawnień do wdrożenia, odczytu zasobów i logów, exec i port-forward. Nie uruchamiaj Compose, innych klientów, skalowania ani testów w trakcie pokazu.
-- [ ] Sprawdź prywatnie konfigurację według [README](../../README.md#setup). Tylko przy braku pliku utwórz go i uzupełnij w prywatnym edytorze. Hasła muszą być bezpieczne dla URL i Cuttlefish, bez `#` i skrajnych spacji. Nie wyświetlaj pliku, nie dodawaj go do Git ani nie nadpisuj danych po rotacji.
-
 ```bash
+git rev-parse --short HEAD
+docker info >/dev/null && echo OK
+set +x
 test -e .env || (umask 077 && cp .env.example .env)
+chmod 600 .env
 git check-ignore .env
 ```
 
-### 2. OpenBao w T1 — wybierz jedną ścieżkę
+Zanotuj identyfikator wersji kodu. Docker powinien zwrócić `OK`, a Git wskazać `.env` jako plik ignorowany.
 
-- [ ] **Istniejąca instalacja.** Sprawdź zgodność lokalnego stanu Terraform, TLS i pliku inicjalizacji z profilem. Przy braku profilu mimo istniejących danych lub braku plików przerwij i sprawdź [procedurę odzyskiwania](../openbao/README.md#operations). Po zatrzymaniu uruchom profil, poczekaj na Running i ręcznie odpieczętuj OpenBao. Dla działającego, odpieczętowanego serwera pomiń start i unseal.
+**Konfiguracja ręczna** — uzupełnij prywatnie [plik `.env`](../../README.md#setup).
+
+- PostgreSQL — `POSTGRES_USER`, `POSTGRES_DB` i `POSTGRES_PASSWORD`. Zachowaj `DATABASE_URL` z szablonu.
+- RabbitMQ — `RABBITMQ_USER` i `RABBITMQ_PASSWORD`.
+
+Użyj różnych losowych haseł bezpiecznych w adresach URL, bez spacji i `#`. Nie nadpisuj danych istniejącej instalacji.
+
+**Sprawdzenie konfiguracji** — nie wyświetlaj pełnej konfiguracji Compose, ponieważ zawiera hasła.
 
 ```bash
-test -s ~/.openbao/jobs/init.json && test -s ~/.openbao/jobs/tls/ca.crt
-minikube start -p jobs --driver=docker --cpus=2 --memory=6144
-kubectl --context jobs -n openbao get pvc
-kubectl --context jobs -n openbao wait --for=jsonpath='{.status.phase}'=Running pod/openbao-0 --timeout=180s
-pnpm openbao:unseal
+docker compose config --quiet
+docker compose config --services
 ```
 
-Oczekuj PVC `data-openbao-0` w stanie Bound. Po restarcie sprawdź również, czy istniejące pody aplikacji mają init container z punktu 3 pokazu.
+Pierwsze polecenie powinno zakończyć się bez komunikatu, drugie wymienić `api`, `worker`, `postgres` i `rabbitmq`.
 
-- [ ] **Wyłącznie zupełnie nowa instalacja** bez starego stanu i plików. Wykonuj po jednym poleceniu, sprawdzaj plany przed zatwierdzeniem. Przed init serwer może być Running i jeszcze nie Ready. [Instrukcja Terraform](../../terraform/openbao/README.md) i [procedura OpenBao](../openbao/README.md) opisują szczegóły.
+## 2. Opcjonalny szybki start w Docker Compose
+
+Dla pełnej demonstracji przejdź bezpośrednio do rozdziału 3. Wariant Compose czyta `.env` i uruchamia wszystkie usługi bez OpenBao i bez `pnpm dev`.
+
+```bash
+docker compose up -d --build --wait
+docker compose ps
+API_URL=http://127.0.0.1:3000
+```
+
+Oczekuj trzech usług `healthy` (PostgreSQL, RabbitMQ, API) oraz trzech działających workerów. Przy pierwszym starcie pustego wolumenu PostgreSQL wykonuje migracje z `db/migrations`.
+
+**Wykonaj teraz rozdział 4 w T1**, a następnie sprawdź log workera, liczbę konsumentów kolejki `jobs` i stany zadań w bazie.
+
+```bash
+docker compose logs --no-color --tail=100 worker | grep -F "Completed job $id"
+docker compose exec -T rabbitmq rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers
+docker compose exec -T postgres sh -c 'psql -X -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT status, count(*) FROM jobs GROUP BY status;"'
+```
+
+Oczekiwane wyniki opisano w rozdziale 5. Do [panelu RabbitMQ](http://127.0.0.1:15672) zaloguj się danymi brokera z `.env`.
+
+- **Zatrzymanie** — po opróżnieniu kolejki wykonaj `docker compose stop`.
+- **Ponowny start** — wykonaj `docker compose start` i ustaw w T1 `API_URL=http://127.0.0.1:3000`.
+
+**Nie używaj `down -v`**, jeśli chcesz zachować dane.
+
+## 3. Kubernetes i OpenBao
+
+Terraform zarządza dwoma niezależnymi wdrożeniami Helm. Najpierw uruchom OpenBao (`terraform/openbao`), następnie Jobs z monitoringiem (`terraform`). Używaj dedykowanego profilu `jobs` i domyślnych zmiennych projektu.
+
+```bash
+node -v
+pnpm -v
+command -v minikube kubectl terraform helm openssl python3 flock
+pnpm install --frozen-lockfile
+minikube profile list
+if test -e ~/.openbao/jobs/init.json; then echo 'Znaleziono lokalny plik inicjalizacji'; fi
+```
+
+Brak profili jest spodziewany przy pierwszym uruchomieniu. Wybierz **3.1 dla nowej instalacji** lub **3.2 dla istniejącej**.
+
+Przy niespójności profilu, lokalnych plików lub stanu Terraform przerwij i sprawdź [procedurę odzyskiwania](../openbao/README.md#operations). Sam brak lokalnego pliku nie oznacza nowej instalacji.
+
+### 3.1. Wyłącznie pierwsza instalacja
+
+Utwórz klaster i przestrzeń nazw, wygeneruj certyfikaty TLS, a następnie zainstaluj serwer OpenBao i Agent Injector. Przy każdym `apply` wpisz `yes` tylko wtedy, gdy plan odpowiada nowej instalacji.
 
 ```bash
 minikube start -p jobs --driver=docker --cpus=2 --memory=6144
+kubectl --context jobs get nodes
 terraform -chdir=terraform/openbao init
 terraform -chdir=terraform/openbao apply -target=kubernetes_namespace_v1.openbao -var="kube_context=jobs"
 pnpm openbao:tls
 terraform -chdir=terraform/openbao apply -var="kube_context=jobs"
 kubectl --context jobs -n openbao wait --for=jsonpath='{.status.phase}'=Running pod/openbao-0 --timeout=180s
-pnpm openbao:init
+kubectl --context jobs -n openbao exec openbao-0 -- bao status -format=json | jq '{initialized,sealed}'
+```
+
+Węzeł powinien mieć stan `Ready`. Nowy pod `openbao-0` może już działać (`Running`), zanim osiągnie gotowość (`Ready`). W stanie `sealed` polecenie `bao status` zwraca kod 2.
+
+Jeśli pod jeszcze nie istnieje, sprawdź zasoby, a następnie ponów tylko oczekiwanie i odczyt stanu.
+
+```bash
+kubectl --context jobs -n openbao get pods,pvc
+```
+
+**Inicjalizację wykonaj dokładnie raz**, wyłącznie na nowym serwerze po potwierdzeniu `initialized: false` i `sealed: true`. Nie inicjalizuj ponownie istniejącej instalacji, również po błędzie zapisu pliku.
+
+```bash
+pnpm openbao:init && test -s ~/.openbao/jobs/init.json && echo OK
+```
+
+Po `OK` zabezpiecz poza repozytorium kopię `~/.openbao/jobs/init.json` (0600). Plik zawiera udziały Shamira i token administracyjny.
+
+Nie wyświetlaj jego zawartości ani plików dostarczonych aplikacji. Zobacz [zasady bezpieczeństwa](../openbao/README.md#security-notes).
+
+```bash
 pnpm openbao:unseal
+kubectl --context jobs -n openbao wait --for=condition=Ready pod --all --timeout=180s
 pnpm openbao:configure
 pnpm openbao:secrets
 ```
 
-Chroń lokalny `~/.openbao/jobs/init.json` (0600). Nie pokazuj tokenów, udziałów Shamira, zawartości plików ani surowych logów. Nie wykonuj inicjalizacji, rotacji ani odtwarzania podczas pokazu.
+Po odpieczętowaniu skrypty konfigurują Kubernetes Auth, role, polityki i KV v2, następnie zapisują dane z `.env` w `secret/jobs/postgres` i `secret/jobs/rabbitmq`.
 
-### 3. Wdrożenie i materiał do TEST-4 w T1
+Oczekuj potwierdzeń zapisu bez wartości. Przejdź do **3.3**.
 
-- [ ] Poczekaj na serwer i injector. Wdróż Jobs z monitoringiem. Sprawdź komunikat `OpenBao preflight passed` przed budową obrazów. Skrypt sprawdza release, initialized, sealed i metadane aktualnych wersji `secret/jobs/postgres` i `secret/jobs/rabbitmq` (bez odczytu wartości). Brak, usunięcie lub zniszczenie wersji blokuje start. Sprawdź uprawnienia i stan KV poza pokazem, bez wymuszania zapisu.
+### 3.2. Kolejne uruchomienia i stan sealed
+
+Przy działającym klastrze pomiń pierwsze polecenie. Po restarcie klastra lub poda OpenBao magazyn wymaga ręcznego odpieczętowania.
 
 ```bash
+minikube start -p jobs --driver=docker --cpus=2 --memory=6144
+kubectl --context jobs -n openbao wait --for=jsonpath='{.status.phase}'=Running pod/openbao-0 --timeout=180s
+kubectl --context jobs -n openbao exec openbao-0 -- bao status -format=json | jq '{initialized,sealed}'
+```
+
+- `initialized: true` i `sealed: true` — wykonaj oba polecenia poniżej.
+- `initialized: true` i `sealed: false` — pomiń `pnpm openbao:unseal`.
+- Nieoczekiwane `initialized: false` lub brak pasującego pliku inicjalizacji — przerwij i sprawdź profil oraz PVC `data-openbao-0` zgodnie z [instrukcją OpenBao](../openbao/README.md#troubleshooting).
+
+```bash
+pnpm openbao:unseal
 kubectl --context jobs -n openbao wait --for=condition=Ready pod --all --timeout=180s
+```
+
+### 3.3. Wdrożenie Jobs i dostęp do API
+
+**T1** — przy pierwszej instalacji lub aktualizacji uruchom wdrożenie. Po zwykłym wznowieniu możesz pominąć ten krok, jeśli zasoby z rozdziału 5 są już gotowe.
+
+```bash
 pnpm k8s:up
 ```
 
-- [ ] **Opcjonalny zapis TEST-4** tylko na izolowanej instalacji, za zgodą na usunięcie jednego zajętego poda workera. Zarezerwuj kilkanaście minut. Możesz użyć istniejącego, sprawdzonego wyniku lub omówić kryteria bez uruchamiania testu. Przed testem poczekaj na stabilne repliki.
+Skrypt sprawdza stan OpenBao i metadane aktualnych wersji obu wpisów KV. Po `OpenBao preflight passed` buduje obrazy, stosuje konfigurację Terraform i wymienia pody API oraz workerów. Poczekaj na `Stack is ready`.
+
+Jeśli przy pierwszej instalacji brakuje wpisów, sprawdź `.env` oraz wynik `pnpm openbao:secrets`. Po rotacji nie wymuszaj zapisu starych danych.
+
+**T2** — pozostaw połączenie otwarte. Po wymianie poda uruchom je ponownie.
+
+```bash
+kubectl --context jobs -n jobs port-forward svc/api 8080:3000
+```
+
+**T1** — po komunikacie `Forwarding from 127.0.0.1:8080` ustaw adres API.
+
+```bash
+API_URL=http://127.0.0.1:8080
+```
+
+## 4. Wysłanie i weryfikacja zadania
+
+Wszystkie trzy bloki wykonaj w tej samej sesji T1 z adresem wybranego środowiska. Najpierw sprawdź dostępność API i połączenie z PostgreSQL.
+
+```bash
+curl -fsS --max-time 5 "$API_URL/health" | jq .
+curl -fsS --max-time 5 "$API_URL/health/ready" | jq .
+```
+
+Oba żądania powinny zwrócić `{"status":"ok"}`. Kod HTTP 503 z `/health/ready` wskazuje na niedostępność bazy.
+
+Wyślij `POST /jobs`. Kod HTTP pojawi się na ekranie, a UUID zostanie zapisany w zmiennej `id`.
+
+```bash
+id=
+reply=$(curl -fsS --max-time 5 -H 'Content-Type: application/json' \
+  -d '{"type":"sum","payload":{"numbers":[1,2,3]}}' \
+  -w '\n%{http_code}' "$API_URL/jobs") &&
+  printf '%s\n' "$reply" &&
+  [[ ${reply##*$'\n'} == 202 ]] &&
+  id=$(jq -er 'select(.status=="pending") | .id | strings | select(length>0)' <<< "${reply%$'\n'*}")
+```
+
+Odpowiedź powinna zawierać `id` i `"status":"pending"`. Kod HTTP 202 potwierdza przyjęcie zadania do realizacji.
+
+Jeśli odpowiedź nie dotarła, sprawdź stan systemu przed ponownym POST, aby uniknąć duplikatu.
+
+Sprawdź stan i wynik zadania przez `GET /jobs/{id}`.
+
+```bash
+job=
+if [[ -n $id ]]; then
+  for i in {1..10}; do
+    job=$(curl -fsS --max-time 3 "$API_URL/jobs/$id") || break
+    jq '{id,status,result}' <<< "$job"
+    jq -e '.status=="pending" or .status=="processing"' <<< "$job" >/dev/null || break
+    sleep 1
+  done
+  jq -e --arg id "$id" '.id==$id and .status=="completed" and .result.sum==6' <<< "$job"
+fi
+```
+
+- `completed` może pojawić się już przy pierwszym odczycie. Końcowe `true` potwierdza zgodność UUID, stan i wynik `{"sum":6}`.
+- Przy `pending` lub `processing` powtórz sam odczyt.
+- Przy `failed` sprawdź kolejki i workery.
+
+W wariancie Compose wróć do rozdziału 2.
+
+## 5. Inspekcja klastra i przetwarzania
+
+```bash
+minikube status -p jobs
+kubectl --context jobs -n openbao exec openbao-0 -- bao status -format=json | jq '{initialized,sealed}'
+kubectl --context jobs -n jobs get deploy,sts,pvc,pods
+kubectl --context jobs -n monitoring get pods
+kubectl --context jobs -n jobs get pods -o custom-columns='POD:.metadata.name,SA:.spec.serviceAccountName,INIT:.spec.initContainers[*].name,EXIT:.status.initContainerStatuses[*].state.terminated.exitCode,APP:.spec.containers[*].name'
+```
+
+- Minikube działa, OpenBao zwraca `initialized: true` i `sealed: false`. Pojedynczy węzeł Raft korzysta z trwałego wolumenu i nie zapewnia wysokiej dostępności.
+- Zasoby typu Deployment `api` i `worker` mają odpowiednio 1/1 i 3/3 gotowych replik.
+- Zasoby typu StatefulSet `postgres` i `rabbitmq` mają po jednej replice i PVC w stanie `Bound`.
+- W przestrzeni nazw `monitoring` poczekaj na gotowość usług.
+- W ostatniej tabeli sprawdź konta `jobs-api`, `jobs-worker`, `jobs-postgres`, `jobs-rabbitmq` oraz kod zakończenia `0` dla `vault-agent-init`.
+
+Agent używa tokenu ServiceAccount i roli OpenBao, zapisuje pliki w pamięci, po czym kończy pracę. Dane dostępowe aplikacji nie trafiają do zwykłych Kubernetes Secrets.
+
+Sprawdź log workera, kolejki i stany zadań w bazie.
+
+```bash
+kubectl --context jobs -n jobs logs -l app=worker -c worker --prefix --tail=100 | grep -F "Completed job $id"
+kubectl --context jobs -n jobs exec rabbitmq-0 -- rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers
+kubectl --context jobs -n jobs exec postgres-0 -- sh -c 'psql -X -U "$(cat "$POSTGRES_USER_FILE")" -d "$(cat "$POSTGRES_DB_FILE")" -c "SELECT status, count(*) FROM jobs GROUP BY status;"'
+```
+
+- **Worker** — wpis `Completed job` powinien wskazać wykonawcę i UUID z rozdziału 4.
+- **RabbitMQ** — kolejka `jobs` powinna mieć trzech konsumentów. Po wykonaniu zadania obie liczby wiadomości (oczekujących i niepotwierdzonych) mogą wynosić zero.
+- **PostgreSQL** — zapytanie powinno wykazać co najmniej jeden rekord `completed`. Liczniki obejmują też wcześniejsze zadania.
+
+## 6. Grafana, Prometheus i k6
+
+**T3** — pozostaw aktywne przekierowanie Grafany. Nie pomijaj `>/dev/null`, ponieważ skrypt wypisuje login i hasło.
+
+```bash
+pnpm k8s:grafana >/dev/null
+```
+
+**T4** — opcjonalnie uruchom przekierowanie Prometheusa.
+
+```bash
+pnpm k8s:monitoring
+```
+
+W [Status → Target health](http://127.0.0.1:9090/targets) sprawdź stan `UP` dla API, workerów i RabbitMQ. Grafana pobiera dane wewnątrz klastra niezależnie od T4.
+
+Otwórz [Jobs live](http://127.0.0.1:3001/d/jobs-live/jobs-live). Użyj zapisanej sesji lub zaloguj się prywatnie przed udostępnieniem ekranu.
+
+**Pierwsze logowanie** — wyłącz historię i synchronizację schowka. W T1 użyj poniższego bloku dla X11. W innym środowisku zastąp pierwszą linię odpowiednim poleceniem.
+
+- Wayland — `clipboard=(wl-copy)`
+- macOS — `clipboard=(pbcopy)`
+- WSL2 — `clipboard=(clip.exe)`
+
+```bash
+clipboard=(xclip -selection clipboard)
+command -v "${clipboard[0]}"
+```
+
+Gdy `command -v` zwróci ścieżkę, wykonuj poniższe linie **pojedynczo**. Nie usuwaj przekierowania do schowka.
+
+1. Po pierwszej linii wklej login do formularza.
+2. Po drugiej wklej hasło.
+3. Trzecią linią wyczyść schowek.
+
+```bash
+kubectl --context jobs -n monitoring get secret kube-prometheus-stack-grafana -o go-template='{{index .data "admin-user" | base64decode}}' | "${clipboard[@]}"
+kubectl --context jobs -n monitoring get secret kube-prometheus-stack-grafana -o go-template='{{index .data "admin-password" | base64decode}}' | "${clipboard[@]}"
+printf ' ' | "${clipboard[@]}"
+```
+
+Wybierz namespace `jobs`, zakres `Last 15 minutes` i odświeżanie `5s`.
+
+W T1 uruchom [test k6](../../loadtest/jobs.js) z aktywnym T2. Test zapisuje rzeczywiste zadania w bazie.
+
+```bash
+BASE_URL=http://127.0.0.1:8080 RATE=5 DURATION=30s pnpm k8s:load
+```
+
+- `BASE_URL` — adres API bez `/jobs`.
+- `RATE` — bazowa liczba żądań na sekundę (1–50). W szczycie ruch wzrasta dwukrotnie.
+- `DURATION` — czas całego testu (10–600 s).
+
+Co piąte zadanie to `csv_stats`, pozostałe to `sum`. Jeśli k6 nie łączy się z API, sprawdź sieć hosta Dockera i dostępność API.
+
+```bash
+curl -fsS http://127.0.0.1:8080/health
+```
+
+**Interpretacja wyników**
+
+- W k6 zanotuj `Load run ID`. Progi to ponad 99% udanych kontroli POST 202, poniżej 1% błędów HTTP, p95 poniżej 1 s i zero `dropped_iterations`.
+- Porównaj `API requests / s` z ukończeniami w `Jobs / s`. Okno 20 s wygładza szczyty. `RabbitMQ · jobs queue` może pokazywać zero, gdy kolejka opróżnia się między pomiarami.
+- Zestaw `Ready worker pods` z `RabbitMQ · jobs consumers`. Wzrost `Retries / s` lub `Dead-letter queue · jobs.dead` wymaga sprawdzenia błędów przetwarzania.
+
+**Weryfikacja ukończenia** — HTTP 202 nie potwierdza wyniku. W T1 otwórz sesję psql.
+
+```bash
+kubectl --context jobs -n jobs exec -it postgres-0 -- sh -c 'psql -X -U "$(cat "$POSTGRES_USER_FILE")" -d "$(cat "$POSTGRES_DB_FILE")"'
+```
+
+W psql wykonaj poniższe polecenie i podaj liczbowy identyfikator testu.
+
+```sql
+\prompt 'Load run ID: ' run
+```
+
+Następnie policz zadania z tego uruchomienia.
+
+```sql
+SELECT type, status, count(*)
+FROM jobs
+WHERE (type = 'sum' AND payload = jsonb_build_object(
+  'numbers', jsonb_build_array(:'run'::bigint, :'run'::bigint + 1000)))
+OR (type = 'csv_stats' AND payload = jsonb_build_object(
+  'csv', format(E'label,value\nk6-%s,10\nb,20\nc,30\n', :'run'::bigint)))
+GROUP BY type, status;
+```
+
+Po opróżnieniu kolejki oczekuj wyłącznie `completed` dla obu typów. Porównaj sumę liczników z liczbą udanych POST.
+
+Wyjdź przez `\q`. Więcej informacji zawiera [opis weryfikacji dostarczenia](../../README.md#verify-delivery-and-clean-up).
+
+## 7. Testy opcjonalne i zatrzymanie
+
+**[TEST-3](../../README.md#worker-parallelism-test-3)** — uruchom test przy stabilnym wdrożeniu i bez innego ruchu.
+
+```bash
+pnpm k8s:parallelism
+```
+
+Skrypt przypisuje zadania do podów na podstawie UUID w logach i porównuje przedziały pracy zapisane w PostgreSQL. Oczekuj liczników o sumie 100, `Overlapping jobs` i `PASS`.
+
+**[TEST-4](../../README.md#worker-failure-and-recovery-test-4-39)** — wyłącznie w izolowanym środowisku, za zgodą na usunięcie zajętego poda.
+
+Zatrzymaj ruch i przekierowania. Po pierwszym poleceniu sprawdź gotowość replik, dopiero potem wykonaj drugie.
 
 ```bash
 TF_VAR_worker_failure_test=true pnpm k8s:up
-pnpm k8s:worker-failure | grep -E '^(Submitted job |Active first attempt on |Original pod gone after |Replacement Ready:|PASS: )' > "$DEMO/test4.txt" && grep '^PASS:' "$DEMO/test4.txt"
+pnpm k8s:worker-failure
 ```
 
-- [ ] **Po włączeniu trybu TEST-4 zawsze przywróć domyślną konfigurację przed prezentacją**, również po błędzie lub przerwaniu testu przez Ctrl+C. Wykonaj poniższy blok osobno. Poczekaj na udany rollout i potwierdź, że ostatnie polecenie zwraca `true` (brak zmiennej `WORKER_FAILURE_TEST` w konfiguracji workera). Jeśli wdrożenie lub kontrola się nie powiedzie, usuń przyczynę i powtórz ten krok przed pokazem.
+Test wymaga zastąpienia poda w ciągu 30 s, co najmniej dwóch prób i poprawnego wyniku CSV. Odzyskanie zadania może potrwać około pięciu minut z powodu dzierżawy w PostgreSQL. RabbitMQ może ponownie dostarczyć wiadomość.
+
+**Po włączeniu TEST-4 zawsze przywróć ustawienia domyślne**, także po błędzie lub Ctrl+C. Wykonaj osobno poniższy blok.
 
 ```bash
 TF_VAR_worker_failure_test=false pnpm k8s:up &&
@@ -88,249 +390,33 @@ TF_VAR_worker_failure_test=false pnpm k8s:up &&
     jq -e 'all(.spec.template.spec.containers[].env[]?; .name != "WORKER_FAILURE_TEST")'
 ```
 
-- [ ] Po ostatnim wdrożeniu sprawdź gotowość. Oczekuj udanych rolloutów, trzech gotowych workerów i działającego monitoringu. Pomiń zakończone pody zadań instalacyjnych. Przy Pending sprawdź wolne zasoby i PVC.
+Przed dalszą pracą sprawdź, czy wdrożenie się powiodło i czy ostatnie polecenie zwróciło `true`. Ten wynik potwierdza brak zmiennej testowej.
 
-```bash
-for ns in openbao jobs monitoring; do
-  kubectl --context jobs -n "$ns" wait --for=condition=Ready pod --field-selector='status.phase!=Succeeded' --timeout=300s || break
-done
-kubectl --context jobs -n jobs get deploy,sts,pvc
-kubectl --context jobs -n monitoring get pods
-```
-
-### 4. Połączenia i dowody
-
-- [ ] T2, pozostaw otwarty dla API.
-
-```bash
-kubectl --context jobs -n jobs port-forward svc/api 8080:3000
-```
-
-- [ ] T3, pozostaw otwarty dla Grafany. Skrypt wypisuje dane logowania na stdout, dlatego przekierowanie jest obowiązkowe. Użyj zapisanej prywatnie sesji lub menedżera haseł. Przy pierwszym logowaniu na Linux/X11 z xclip i wyłączoną historią schowka możesz przenieść pola bezpośrednio do formularza poleceniami poniżej.
-
-```bash
-pnpm k8s:grafana >/dev/null
-```
-
-Tylko w wariancie z `xclip` wykonuj polecenia w T1 pojedynczo. Po każdej z dwóch pierwszych linii wklej do odpowiedniego pola w [Grafanie](http://127.0.0.1:3001/d/jobs-live/jobs-live), potem wyczyść schowek. Rób to wyłącznie poza transmisją.
-
-```bash
-kubectl --context jobs -n monitoring get secret kube-prometheus-stack-grafana -o go-template='{{index .data "admin-user" | base64decode}}' | xclip -selection clipboard
-kubectl --context jobs -n monitoring get secret kube-prometheus-stack-grafana -o go-template='{{index .data "admin-password" | base64decode}}' | xclip -selection clipboard
-printf '' | xclip -selection clipboard
-```
-
-- [ ] T4, pozostaw otwarty dla Prometheusa.
-
-```bash
-pnpm k8s:monitoring
-```
-
-- [ ] T1, oczekuj HTTP 200 i dostępnych serii. W [Prometheus](http://127.0.0.1:9090) sprawdź Status → Target health dla API, workerów i RabbitMQ (UP). W Jobs live wybierz namespace jobs, ostatnie 15 min i odświeżanie co 5 s. Zapisz stan początkowy jobs.dead. Poczekaj na pustą kolejkę jobs i brak ruchu. Przy zaległościach wyjaśnij przyczynę przed próbą, nie czyść tabel ani kolejek.
-
-```bash
-curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/health
-curl -fsS http://127.0.0.1:3001/api/health | jq .database
-curl -fsSG http://127.0.0.1:9090/api/v1/query --data-urlencode 'query=sum by(queue)(rabbitmq_queue_messages{namespace="jobs",queue=~"jobs|jobs.dead"})' | jq '.data.result[] | [.metric.queue,.value[1]]'
-```
-
-- [ ] T5, sprawdź obraz Docker i połączenie z hostem. Oczekuj Load run ID i spełnionych progów. Na Docker Desktop włącz host networking, na WSL uruchom forward i Docker w tym samym środowisku. k6 i ręczne POST pozostawiają rzeczywiste rekordy. Zanotuj identyfikatory, porównuj tylko bieżący UUID i przedział czasu. Odczekaj po rozgrzewce aż ruch ustanie.
-
-```bash
-BASE_URL=http://127.0.0.1:8080 RATE=2 DURATION=10s pnpm k8s:load
-```
-
-- [ ] T1, zbierz wynik TEST-3 wcześniej, bo samo oczekiwanie na bazę może zająć dwie minuty. Wymagaj kodu 0, liczników o sumie 100, Overlapping jobs i PASS. Test usuwa własne dopasowane ukończone rekordy. W razie błędu sprawdź stabilność workerów i dostęp do logów przed powtórką.
-
-```bash
-pnpm k8s:parallelism | grep -E 'matching completion logs$|^Overlapping jobs:|^PASS:' > "$DEMO/test3.txt" && grep '^PASS:' "$DEMO/test3.txt"
-```
-
-- [ ] Przygotuj z próby oznaczone datą, sprawdzone zrzuty zasobów, bezpiecznych pól OpenBao, odpowiedzi API i wykresów. Pokazuj wyłącznie udane wyniki testów. Materiały archiwalne zawsze zapowiadaj jako zapis z próby. Przed startem wyczyść ekran T1 i T5, udostępniaj tylko te okna i kartę dashboardu.
-
-## Pokaz na żywo · 7:30
-
-Uruchom stoper. Polecenia wklejaj blokami. Po 10 s bez odpowiedzi przerwij wiszące zapytanie Ctrl+C i użyj wskazanego wariantu awaryjnego. Wyjątkiem jest zaplanowany przebieg k6.
-
-### 1. 0:00–0:45 · Co zobaczy klient? (45 s, T1)
-
-```bash
-curl -fsS --max-time 3 -o /dev/null -w 'GET /health HTTP %{http_code}\n' http://127.0.0.1:8080/health
-```
-
-**Ekran** — `GET /health HTTP 200`. **Awaria** — sprawdź T2 poza pokazem, teraz przejdź do zasobów.
-
-> Wyobraźmy sobie, że użytkownik wysyła plik CSV do analizy. Czy musi trzymać połączenie aż do końca obliczeń? Nasze API w Node.js i TypeScript zwraca identyfikator. RabbitMQ przekazuje pracę jednemu z workerów, a PostgreSQL przechowuje stan i wynik. Za chwilę sprawdzimy ten mechanizm na sumie trzech liczb. Kubernetes utrzymuje repliki, Terraform zarządza wdrożeniami Helm, a OpenBao dostarcza dane dostępowe. Prometheus zbiera metryki, które obejrzymy w Grafanie. Odpowiedź 200 mówi na razie tylko, że API odpowiada.
-
-### 2. 0:45–1:45 · Infrastruktura
-
-**0:45–1:05 · 20 s, T1**
-
-```bash
-minikube status -p jobs
-```
-
-**Ekran** — host, kubelet i apiserver Running. **Awaria** — jeśli Minikube odpowiada wolno, przejdź do kubectl.
-
-> Wszystko działa lokalnie w profilu jobs. Rozdzieliliśmy role między pody, ale działają na jednej maszynie. Utrata całego węzła byłaby poważniejsza niż utrata jednego procesu.
-
-**1:05–1:45 · 40 s, T1**
-
-```bash
-kubectl --context jobs -n jobs get deploy,sts,pvc
-kubectl --context jobs -n jobs get pods
-```
-
-**Ekran** — Deployment api i worker, StatefulSet postgres i rabbitmq, PVC Bound, pody Running i Ready. **Awaria** — pokaż zrzut z próby, nazwij aktualny brak gotowości.
-
-> API i workery są bezstanowe. Kubernetes może zastąpić ich pody, bo stan zadania przechowujemy poza procesem. PostgreSQL i RabbitMQ mają stabilne nazwy podów i własne wolumeny. Spójrzmy na kolumnę READY. Liczba gotowych replik powinna odpowiadać liczbie żądanej. To jeszcze nie mówi nam, czy każdy worker faktycznie dostaje pracę. Do tego wrócimy po wysłaniu zadania.
-
-### 3. 1:45–2:45 · OpenBao
-
-**1:45–2:10 · 25 s, T1**
-
-```bash
-kubectl --context jobs -n openbao exec openbao-0 -- bao status -format=json | jq '{initialized,sealed}'
-```
-
-**Ekran** — `initialized: true`, `sealed: false`. **Awaria** — przy sealed lub braku dostępu przejdź na zapis próby. Nie odpieczętowuj na ekranie.
-
-> OpenBao ma osobny stos Terraform i jeden węzeł Raft z trwałym wolumenem. Nie zapewnia wysokiej dostępności. Po restarcie ręcznie odpieczętowujemy go udziałami Shamira. Przed wdrożeniem k8s:up sprawdził też metadane obu wpisów KV v2. Teraz widzimy wyłącznie stan serwera.
-
-**2:10–2:45 · 35 s, T1**
-
-```bash
-kubectl --context jobs -n jobs get pods -o custom-columns='POD:.metadata.name,SA:.spec.serviceAccountName,INIT:.spec.initContainers[*].name,EXIT:.status.initContainerStatuses[*].state.terminated.exitCode,APP:.spec.containers[*].name'
-```
-
-**Ekran** — jobs-api, jobs-worker, jobs-postgres i jobs-rabbitmq, `vault-agent-init` z kodem 0, po jednym kontenerze aplikacji. **Awaria** — jeśli brakuje init, pokaż zrzut z próby i zaznacz, że bieżące wstrzyknięcie jest niepotwierdzone.
-
-> Injector dodaje kontener startowy. Agent uwierzytelnia się w OpenBao tokenem ServiceAccount przez Kubernetes Auth. Rola ogranicza odczyt do potrzebnych ścieżek. Agent zapisuje pliki w pamięci i kończy pracę. API i worker czytają jobs.json, PostgreSQL osobne pliki, a RabbitMQ plik konfiguracji. Nie trzymamy tych danych w zwykłych Secretach aplikacji. Lokalny Docker Compose nadal korzysta z .env.
-
-### 4. 2:45–4:00 · Jedno zadanie
-
-**2:45–3:20 · 35 s, T1**
-
-```bash
-id=
-reply=$(curl -fsS --max-time 5 -H 'Content-Type: application/json' \
-  -d '{"type":"sum","payload":{"numbers":[1,2,3]}}' \
-  -w '\n%{http_code}' http://127.0.0.1:8080/jobs) &&
-  [[ ${reply##*$'\n'} == 202 ]] &&
-  id=$(jq -er 'select(.status=="pending") | .id | select(test("^[0-9a-fA-F-]{36}$"))' <<< "${reply%$'\n'*}") &&
-  printf 'HTTP 202\n%s\n' "${reply%$'\n'*}"
-```
-
-**Ekran** — HTTP 202, JSON z `id` (UUID) i `status` równym `pending`. **Awaria** — przy braku potwierdzenia nie ponawiaj POST w ciemno. Pokaż obie odpowiedzi z próby.
-
-> Ile wynosi jeden plus dwa plus trzy? Znamy wynik, więc łatwo sprawdzimy poprawność całej ścieżki. Klient wysyła POST na /jobs. API zapisuje zadanie w PostgreSQL i publikuje wiadomość w RabbitMQ. Kod 202 potwierdza przyjęcie. Zwrócony identyfikator zapisuję w zmiennej, żeby za chwilę odpytać dokładnie to samo zadanie.
-
-**3:20–4:00 · 40 s, T1**
-
-```bash
-if [[ -n $id ]]; then
-  for i in {1..5}; do
-    job=$(curl -fsS --max-time 2 "http://127.0.0.1:8080/jobs/$id") || break
-    jq '{id,status,result}' <<< "$job"
-    jq -e '.status=="pending" or .status=="processing"' <<< "$job" >/dev/null || break
-    sleep 1
-  done
-fi
-```
-
-**Ekran** — ten sam UUID, `completed`, `"result": {"sum": 6}`. Pierwszy GET może już zwrócić wynik. **Awaria** — po pięciu odczytach lub przy failed pokaż ostatni stan, następnie oznaczony zrzut sukcesu.
-
-> Worker odbiera wiadomość z kolejki jobs, przejmuje zadanie, liczy sumę i zapisuje wynik w PostgreSQL. Potem potwierdza odbiór wiadomości. GET /jobs z naszym UUID odczytuje stan z bazy. Przy tak krótkim obliczeniu łatwo przegapić processing. Porównuję identyfikatory i sprawdzam szóstkę. Teraz wiemy, że przynajmniej jeden worker wykonał zadanie.
-
-### 5. 4:00–5:00 · Równoległość
-
-**4:00–4:20 · 20 s, T1**
-
-```bash
-kubectl --context jobs -n jobs get pods -l app=worker
-```
-
-**Ekran** — trzy różne nazwy, każda 1/1 Running. **Awaria** — podaj rzeczywistą liczbę gotowych podów i oddziel ją od historii testu.
-
-> Trzy repliki konsumują z tej samej kolejki. Nie oczekujemy idealnego podziału po jednej trzeciej. Jak odróżnić gotowość trzech procesów od rzeczywistej pracy w tym samym czasie?
-
-**4:20–5:00 · 40 s, T1**
-
-```bash
-grep -q '^PASS:' "$DEMO/test3.txt" && cat "$DEMO/test3.txt"
-```
-
-**Ekran** — wcześniejszy TEST-3, co najmniej dwa dodatnie liczniki, Overlapping jobs i PASS. Wskaż dwie nazwy i ich faktyczne liczby. **Awaria** — użyj zrzutu TEST-3. Bez wyniku omów tylko metodę.
-
-> To zapis wcześniejszego testu stu zadań. Skrypt dopasował identyfikatory do logów ukończenia na konkretnych podach. Następnie porównał czasy rozpoczęcia i zakończenia z PostgreSQL. Wiersz Overlapping jobs wskazuje parę z różnych podów, dla której przedziały pracy się pokryły. Taki pomiar pozwala odróżnić równoległość od sytuacji, w której dwa workery pracują na zmianę.
-
-### 6. 5:00–6:30 · Monitoring pod obciążeniem
-
-**5:00–5:20 · 20 s, T1 i przeglądarka**
-
-```bash
-curl -fsS --max-time 3 http://127.0.0.1:3001/api/health | jq .database
-```
-
-Przełącz się na [Jobs live](http://127.0.0.1:3001/d/jobs-live/jobs-live) przez działający T3. **Ekran** — `"ok"` i wykresy. **Awaria** — użyj przygotowanego zrzutu, jeżeli sesja wygasła lub widać No data.
-
-> Najpierw spójrzmy na prawy brzeg wykresów przed obciążeniem. Prometheus pobiera metryki API i workerów na osobnym porcie 9100. Grafana pokazuje także kolejkę z perspektywy brokera. Health check nie podbija wykresu żądań API.
-
-**5:20–6:05 · 45 s, T5 i przeglądarka**
-
-```bash
-BASE_URL=http://127.0.0.1:8080 RATE=25 DURATION=30s pnpm k8s:load
-```
-
-Wróć od razu do wykresów. **Ekran** — Load run ID, wzrost API requests / s i Jobs / s po kolejnych próbkach. **Awaria** — przy błędzie Docker lub opóźnieniu pomiarów pokaż zrzut opisany czasem próby, bez ponownego obciążenia.
-
-> k6 wysyła sumy i co piąte zadanie ze statystykami CSV. Ruch rośnie do 25 żądań na sekundę, na chwilę do 50 i opada. Porównajmy tempo przyjmowania żądań i kończenia zadań. Wykresy korzystają z okna 20 sekund, więc szczyt jest wygładzony. W RabbitMQ · jobs queue widzimy wiadomości gotowe i łącznie z niepotwierdzonymi. Nawet przy dużym ruchu kolejka może spaść do zera między pomiarami.
-
-**6:05–6:30 · 25 s, T1 i przeglądarka**
-
-```bash
-kubectl --context jobs -n jobs get deploy worker
-```
-
-**Ekran** — READY 3/3, porównaj z Ready worker pods i RabbitMQ · jobs consumers. Sprawdź podsumowanie T5 (202, p95 poniżej 1 s, zero dropped iterations). **Awaria** — przy rozbieżności wskaż opóźnienie lub błąd jako wymagający sprawdzenia.
-
-> Liczba gotowych podów i liczba konsumentów opisują różne rzeczy. Worker może być uruchomiony, a jeszcze nie odbierać wiadomości. Sprawdzam także Errors / s i Retries / s. Sam sukces HTTP w k6 nie dowodzi ukończenia każdego zadania.
-
-### 7. 6:30–7:30 · Awaria i wnioski (60 s, T1)
-
-```bash
-if grep -qs '^PASS:' "$DEMO/test4.txt"; then
-  cat "$DEMO/test4.txt"
-else
-  grep -E 'Replacement deadline missed|Recovery observed' scripts/k8s-worker-failure.ts
-fi
-```
-
-**Ekran** — archiwalny TEST-4 z UUID, starym i nowym UID, czasem Replacement Ready i PASS. **Wariant bez zapisu** — widoczne linie kodu to kryteria testu. Powiedz wprost „Pokazuję kod testu, nie mam potwierdzonego pomiaru”. Przy awarii terminala omów kryteria ustnie.
-
-> Co się stanie, jeśli worker zniknie po przejęciu zadania CSV? TEST-4 usuwa zajęty pod i mierzy dwa czasy. ReplicaSet ma 30 sekund na zastąpienie poda gotową repliką. Odzyskanie zadania trwa zwykle około pięciu minut. RabbitMQ ponownie udostępnia niepotwierdzoną wiadomość, ale w bazie obowiązuje jeszcze dzierżawa poprzedniej próby. Kolejka retry odracza pracę o dziesięć sekund za każdym razem. Test wymaga co najmniej dwóch prób, stanu completed i poprawnych statystyk CSV. Dostarczenie może się powtórzyć, więc nie zakładamy exactly-once. Pokazaliśmy, jak klient może odebrać wynik po czasie, jak mierzyć pracę wielu replik i jak obserwować kolejkę. Ograniczenia tego środowiska to pojedynczy węzeł, jeden serwer OpenBao i czas oczekiwania na wygaśnięcie dzierżawy.
-
-## Lista kontrolna próby i zakończenie
-
-- [ ] Po przygotowaniu uruchom stoper od zera. Wykonaj wszystkie bloki 1–7 z komentarzem, przełączaniem okien i oznaczeniem archiwaliów. Zapisuj czasy odcinków, również przy niepowodzeniu.
-
-| Odcinek      | Plan               | Pomiar | Wynik / uwagi |
-| ------------ | ------------------ | ------ | ------------- |
-| 1            | 0:45               |        |               |
-| 2a / 2b      | 0:20 / 0:40        |        |               |
-| 3a / 3b      | 0:25 / 0:35        |        |               |
-| 4a / 4b      | 0:35 / 0:40        |        |               |
-| 5a / 5b      | 0:20 / 0:40        |        |               |
-| 6a / 6b / 6c | 0:20 / 0:45 / 0:25 |        |               |
-| 7            | 1:00               |        |               |
-| Razem        | 7:30               |        |               |
-
-- [ ] Potwierdź 200, 202, zgodne UUID i completed z sumą 6. Sprawdź dowód pracy dwóch podów i źródło materiału TEST-4.
-- [ ] Sprawdź widoczność zmian na wykresach, wynik k6 i powrót kolejki do poziomu początkowego. Nie przypisuj wcześniejszych pików nowemu przebiegowi.
-- [ ] Sprawdź czytelność z dystansu, szerokość kolumn, brak danych dostępowych na ekranie i zrzutach oraz poprawność filtrów OpenBao.
-- [ ] Zaznacz przekroczenia. Jeśli metryki docierają późno, rozpocznij k6 wraz z otwarciem dashboardu. Skróć komentarz lub przećwicz przełączanie okien. Powtórz całość aż zmierzony czas wyniesie 7–8 minut.
-- [ ] Po ostatnim pokazie zatrzymaj T2–T4 przez Ctrl+C. W T1 zatrzymaj profil, zachowując wolumeny. Usunięcie klastra usuwa też PVC Raft i sekrety. Po ponownym starcie wróć do procedury unseal.
+**Zatrzymanie klastra** — poczekaj na opróżnienie kolejki, zakończ aktywne przekierowania przez Ctrl+C w T2–T4 i zatrzymaj profil w T1.
 
 ```bash
 minikube stop -p jobs
+minikube status -p jobs
 ```
+
+Oczekiwany stan to `Stopped`. Aby wznowić pracę, wykonaj kroki 3.2–3.3 i ponownie otwórz potrzebne przekierowania.
+
+**Uwaga** — `pnpm k8s:down` i `minikube delete -p jobs` usuwają klaster wraz z PVC Raft i sekretami OpenBao.
+
+## Scenariusz prezentacji — 7–8 minut
+
+Plan na **7:30** zakłada działający klaster, zalogowaną Grafanę i aktywne przekierowania.
+
+Przed wystąpieniem wykonaj pełną próbę ze stoperem, zapisz czasy odcinków, sprawdź czytelność wykresów i brak sekretów na ekranie. Przygotuj oznaczone zrzuty z próby na wypadek opóźnień.
+
+| Czas      | Demonstracja                                                                           |
+| --------- | -------------------------------------------------------------------------------------- |
+| 0:00–0:45 | Przepływ zadania i dwie odpowiedzi `ok` (rozdz. 4)                                     |
+| 0:45–1:45 | Minikube, repliki API i workerów, trwałe wolumeny (rozdz. 5)                           |
+| 1:45–2:45 | Stan OpenBao, konta usług i kod zakończenia agenta                                     |
+| 2:45–4:00 | POST i GET (rozdz. 4), zgodność UUID, `completed` i suma 6                             |
+| 4:00–5:00 | Log workera, konsumenci RabbitMQ i zapis wcześniejszego TEST-3                         |
+| 5:00–6:30 | Jobs live i 30 s k6 (rozdz. 6). Tempo żądań i ukończeń, długość kolejki                |
+| 6:30–7:30 | TEST-4 bez uruchamiania. Wymiana poda a odzyskanie zadania. Ograniczenia jednego węzła |
+
+Jeśli nie ma potwierdzonych wyników testów, przedstaw tylko ich metodę i kryteria. Materiały z próby wyraźnie odróżnij od bieżących pomiarów.
