@@ -1,6 +1,6 @@
 # TEST-5 (#23) · Przetwarzanie zadań w Kubernetes
 
-Pełna demonstracja obejmuje Minikube, OpenBao, monitoring i test obciążeniowy. Do szybkiego sprawdzenia API wystarczy Docker Compose. Oba warianty mają osobne bazy i kolejki.
+Wariant Kubernetes obejmuje Minikube, OpenBao, monitoring i test obciążeniowy. Do szybkiego sprawdzenia API wystarczy Docker Compose. Oba warianty mają osobne bazy i kolejki.
 
 **Przepływ zadania** — API w Node.js i TypeScript zapisuje w PostgreSQL rekord `pending`, publikuje wiadomość w RabbitMQ i zwraca UUID. Jeden z workerów pobiera wiadomość z kolejki `jobs`, oblicza wynik, zapisuje go w bazie i potwierdza odbiór. Klient odczytuje wynik przez API.
 
@@ -47,7 +47,9 @@ Zanotuj identyfikator wersji kodu. Docker powinien zwrócić `OK`, a Git wskaza�
 - PostgreSQL — `POSTGRES_USER`, `POSTGRES_DB` i `POSTGRES_PASSWORD`. Zachowaj `DATABASE_URL` z szablonu.
 - RabbitMQ — `RABBITMQ_USER` i `RABBITMQ_PASSWORD`.
 
-Użyj różnych losowych haseł bezpiecznych w adresach URL, bez spacji i `#`. Nie nadpisuj danych istniejącej instalacji.
+Użyj dwóch różnych losowych haseł bezpiecznych w adresach URL, bez spacji i `#`. Przy generowaniu nowych haseł pomiń też `$`. Nie nadpisuj danych istniejącej instalacji.
+
+Jeśli hasło zawiera `$`, w pliku `.env` **ujmij całą wartość po znaku `=` w pojedyncze cudzysłowy** (`'`). Bez nich lub w podwójnych cudzysłowach Compose może potraktować fragment `$NAZWA` jako odwołanie do zmiennej. Skrypt `pnpm openbao:secrets` usuwa zewnętrzne cudzysłowy i odczytuje wartość dosłownie. Nie zastępuj `$` przez `$$`, bo skrypt zachowa oba znaki.
 
 **Sprawdzenie konfiguracji** — nie wyświetlaj pełnej konfiguracji Compose, ponieważ zawiera hasła.
 
@@ -60,7 +62,7 @@ Pierwsze polecenie powinno zakończyć się bez komunikatu, drugie wymienić `ap
 
 ## 2. Opcjonalny szybki start w Docker Compose
 
-Dla pełnej demonstracji przejdź bezpośrednio do rozdziału 3. Wariant Compose czyta `.env` i uruchamia wszystkie usługi bez OpenBao i bez `pnpm dev`.
+Aby uruchomić aplikację w Kubernetes, przejdź bezpośrednio do rozdziału 3. Wariant Compose czyta `.env` i uruchamia wszystkie usługi bez OpenBao i bez `pnpm dev`.
 
 ```bash
 docker compose up -d --build --wait
@@ -117,6 +119,8 @@ kubectl --context jobs -n openbao wait --for=jsonpath='{.status.phase}'=Running 
 kubectl --context jobs -n openbao exec openbao-0 -- bao status -format=json | jq '{initialized,sealed}'
 ```
 
+Stan `Running` poda nie gwarantuje, że OpenBao już nasłuchuje na porcie `8200`. Jeśli `bao status` zwróci `connection refused`, odczekaj kilka sekund i powtórz tylko ostatnie polecenie.
+
 Węzeł powinien mieć stan `Ready`. Nowy pod `openbao-0` może już działać (`Running`), zanim osiągnie gotowość (`Ready`). W stanie `sealed` polecenie `bao status` zwraca kod 2.
 
 Jeśli pod jeszcze nie istnieje, sprawdź zasoby, a następnie ponów tylko oczekiwanie i odczyt stanu.
@@ -155,6 +159,8 @@ minikube start -p jobs --driver=docker --cpus=2 --memory=6144
 kubectl --context jobs -n openbao wait --for=jsonpath='{.status.phase}'=Running pod/openbao-0 --timeout=180s
 kubectl --context jobs -n openbao exec openbao-0 -- bao status -format=json | jq '{initialized,sealed}'
 ```
+
+Stan `Running` poda nie gwarantuje, że OpenBao już nasłuchuje na porcie `8200`. Jeśli `bao status` zwróci `connection refused`, odczekaj kilka sekund i powtórz tylko ostatnie polecenie.
 
 - `initialized: true` i `sealed: true` — wykonaj oba polecenia poniżej.
 - `initialized: true` i `sealed: false` — pomiń `pnpm openbao:unseal`.
@@ -283,7 +289,7 @@ pnpm k8s:monitoring
 
 W [Status → Target health](http://127.0.0.1:9090/targets) sprawdź stan `UP` dla API, workerów i RabbitMQ. Grafana pobiera dane wewnątrz klastra niezależnie od T4.
 
-Otwórz [Jobs live](http://127.0.0.1:3001/d/jobs-live/jobs-live). Użyj zapisanej sesji lub zaloguj się prywatnie przed udostępnieniem ekranu.
+Otwórz [Jobs live](http://127.0.0.1:3001/d/jobs-live/jobs-live). Użyj zapisanej sesji lub zaloguj się bez udostępniania ekranu.
 
 **Pierwsze logowanie** — wyłącz historię i synchronizację schowka. W T1 użyj poniższego bloku dla X11. W innym środowisku zastąp pierwszą linię odpowiednim poleceniem.
 
@@ -313,11 +319,11 @@ Wybierz namespace `jobs`, zakres `Last 15 minutes` i odświeżanie `5s`.
 W T1 uruchom [test k6](../../loadtest/jobs.js) z aktywnym T2. Test zapisuje rzeczywiste zadania w bazie.
 
 ```bash
-BASE_URL=http://127.0.0.1:8080 RATE=5 DURATION=30s pnpm k8s:load
+BASE_URL=http://127.0.0.1:8080 RATE=20 DURATION=30s pnpm k8s:load
 ```
 
 - `BASE_URL` — adres API bez `/jobs`.
-- `RATE` — bazowa liczba żądań na sekundę (1–50). W szczycie ruch wzrasta dwukrotnie.
+- `RATE` — bazowa liczba żądań na sekundę (1–50). W szczycie ruch wzrasta dwukrotnie. Wartość `20` ułatwia obserwację ruchu w Grafanie. Na komputerze o ograniczonych zasobach zmniejsz `RATE`.
 - `DURATION` — czas całego testu (10–600 s).
 
 Co piąte zadanie to `csv_stats`, pozostałe to `sum`. Jeśli k6 nie łączy się z API, sprawdź sieć hosta Dockera i dostępność API.
@@ -402,21 +408,3 @@ minikube status -p jobs
 Oczekiwany stan to `Stopped`. Aby wznowić pracę, wykonaj kroki 3.2–3.3 i ponownie otwórz potrzebne przekierowania.
 
 **Uwaga** — `pnpm k8s:down` i `minikube delete -p jobs` usuwają klaster wraz z PVC Raft i sekretami OpenBao.
-
-## Scenariusz prezentacji — 7–8 minut
-
-Plan na **7:30** zakłada działający klaster, zalogowaną Grafanę i aktywne przekierowania.
-
-Przed wystąpieniem wykonaj pełną próbę ze stoperem, zapisz czasy odcinków, sprawdź czytelność wykresów i brak sekretów na ekranie. Przygotuj oznaczone zrzuty z próby na wypadek opóźnień.
-
-| Czas      | Demonstracja                                                                           |
-| --------- | -------------------------------------------------------------------------------------- |
-| 0:00–0:45 | Przepływ zadania i dwie odpowiedzi `ok` (rozdz. 4)                                     |
-| 0:45–1:45 | Minikube, repliki API i workerów, trwałe wolumeny (rozdz. 5)                           |
-| 1:45–2:45 | Stan OpenBao, konta usług i kod zakończenia agenta                                     |
-| 2:45–4:00 | POST i GET (rozdz. 4), zgodność UUID, `completed` i suma 6                             |
-| 4:00–5:00 | Log workera, konsumenci RabbitMQ i zapis wcześniejszego TEST-3                         |
-| 5:00–6:30 | Jobs live i 30 s k6 (rozdz. 6). Tempo żądań i ukończeń, długość kolejki                |
-| 6:30–7:30 | TEST-4 bez uruchamiania. Wymiana poda a odzyskanie zadania. Ograniczenia jednego węzła |
-
-Jeśli nie ma potwierdzonych wyników testów, przedstaw tylko ich metodę i kryteria. Materiały z próby wyraźnie odróżnij od bieżących pomiarów.
